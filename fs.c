@@ -7948,6 +7948,7 @@ a system folder cannot be used (usually ancient versions of Windows).
 HRESULT fs_get_executable_directory_win32(char* pPath)
 {
     DWORD result;
+    int dirLen;
 
     result = GetModuleFileNameA(NULL, pPath, 260);
     if (result == 0) {
@@ -7963,7 +7964,15 @@ HRESULT fs_get_executable_directory_win32(char* pPath)
         return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
     }
 
-    fs_path_directory(pPath, 260, pPath, result);
+    dirLen = fs_path_directory(pPath, 260, pPath, result);
+    if (dirLen < 0) {
+        return E_FAIL;
+    }
+
+    if (dirLen > 0 && pPath[dirLen - 1] == ':') {
+        pPath[dirLen + 0] = '\\';
+        pPath[dirLen + 1] = '\0';
+    }
 
     return S_OK;
 }
@@ -8151,15 +8160,12 @@ FS_API size_t fs_sysdir(fs_sysdir_type type, char* pDst, size_t dstCap)
                 /* There's no proper known folder for caches. We'll just use %LOCALAPPDATA%\Cache. */
                 hr = fs_get_folder_path_win32(pPath, CSIDL_LOCAL_APPDATA);
                 if (SUCCEEDED(hr)) {
-                    const char* pCacheSuffix = "\\Cache";
-                    size_t localAppDataLen = strlen(pPath);
-                    size_t cacheSuffixLen = strlen(pCacheSuffix);
-                    fullLength = localAppDataLen + cacheSuffixLen;
+                    size_t localAppDataLen;
 
+                    localAppDataLen = strlen(pPath);
+                    fullLength = fs_path_append(NULL, 0, pPath, localAppDataLen, "Cache", sizeof("Cache") - 1);
                     if (pDst != NULL && fullLength < dstCap) {
-                        FS_COPY_MEMORY(pDst, pPath, localAppDataLen);
-                        FS_COPY_MEMORY(pDst + localAppDataLen, pCacheSuffix, cacheSuffixLen);
-                        pDst[fullLength] = '\0';
+                        fs_path_append(pDst, dstCap, pPath, localAppDataLen, "Cache", sizeof("Cache") - 1);
                     }
                 }
             } break;
