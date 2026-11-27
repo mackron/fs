@@ -6362,9 +6362,9 @@ static fs_result fs_info_posix(fs* pFS, const char* pPath, int openMode, fs_file
 typedef struct fs_file_posix
 {
     int fd;
-    fs_bool32 isStandardHandle;
-    int openMode;       /* The original open mode for duplication purposes. */
-    char* pFilePath;    /* A copy of the original file path for duplication purposes. */
+    fs_bool32 isStandardHandle; /* Whether or not the file handle is to stdout, stderr or stdin. */
+    int openMode;               /* The original open mode for duplication purposes. */
+    char* pFilePath;            /* A copy of the original file path for duplication purposes. */
     char  pFilePathStack[128];
     char* pFilePathHeap;
 } fs_file_posix;
@@ -7146,6 +7146,22 @@ static void fs_uninit_win32(fs* pFS)
     (void)pFS;
 }
 
+#if defined(_MSC_VER) && _MSC_VER >= 1400
+    #pragma warning(push)
+    #pragma warning(disable: 4996)
+#endif
+static fs_bool32 fs_is_win9x(void)
+{
+    #if defined(_WIN64)
+        return FS_FALSE;
+    #else
+        return (GetVersion() & 0x80000000UL) != 0;
+    #endif
+}
+#if defined(_MSC_VER) && _MSC_VER >= 1400
+    #pragma warning(pop)
+#endif
+
 static fs_result fs_remove_win32(fs* pFS, const char* pFilePath)
 {
     BOOL resultWin32;
@@ -7311,8 +7327,9 @@ done:
 typedef struct fs_file_win32
 {
     HANDLE hFile;
-    fs_bool32 isStandardHandle;
-    int openMode;       /* The original open mode for duplication purposes. */
+    fs_bool32 isStandardHandle; /* Whether or not the file handle is to stdout, stderr or stdin. */
+    fs_bool32 seekToEndOnWrite;
+    int openMode;               /* The original open mode for duplication purposes. */
     char* pFilePath;
     char  pFilePathStack[256];
     char* pFilePathHeap;
@@ -7362,19 +7379,24 @@ static fs_result fs_file_open_win32(fs* pFS, fs_stream* pStream, const char* pFi
 
     if ((openMode & FS_WRITE) != 0) {
         dwShareMode |= FILE_SHARE_WRITE;
+        dwCreationDisposition = OPEN_ALWAYS;
+
+        if ((openMode & FS_APPEND) != 0) {
+            pFileWin32->seekToEndOnWrite = fs_is_win9x();
+            if (pFileWin32->seekToEndOnWrite) {
+                dwDesiredAccess |= GENERIC_WRITE;
+            } else {
+                dwDesiredAccess |= FILE_APPEND_DATA;
+            }
+        } else {
+            dwDesiredAccess |= GENERIC_WRITE;
+            if ((openMode & FS_TRUNCATE) != 0) {
+                dwCreationDisposition = CREATE_ALWAYS;
+            }
+        }
 
         if ((openMode & FS_EXCLUSIVE) != 0) {
-            dwDesiredAccess      |= GENERIC_WRITE;
             dwCreationDisposition = CREATE_NEW;
-        } else if ((openMode & FS_APPEND) != 0) {
-            dwDesiredAccess      |= FILE_APPEND_DATA;
-            dwCreationDisposition = OPEN_ALWAYS;
-        } else if ((openMode & FS_TRUNCATE) != 0) {
-            dwDesiredAccess      |= GENERIC_WRITE;
-            dwCreationDisposition = CREATE_ALWAYS;
-        } else {
-            dwDesiredAccess      |= GENERIC_WRITE;
-            dwCreationDisposition = OPEN_ALWAYS;
         }
     }
 
@@ -7481,6 +7503,8 @@ static fs_result fs_file_read_win32(fs_file* pFile, void* pDst, size_t bytesToRe
     return FS_SUCCESS;
 }
 
+static fs_result fs_file_seek_win32(fs_file* pFile, fs_int64 offset, fs_seek_origin origin);
+
 static fs_result fs_file_write_win32(fs_file* pFile, const void* pSrc, size_t bytesToWrite, size_t* pBytesWritten)
 {
     fs_file_win32* pFileWin32 = (fs_file_win32*)fs_file_get_backend_data(pFile);
@@ -7495,6 +7519,16 @@ static fs_result fs_file_write_win32(fs_file* pFile, const void* pSrc, size_t by
     while (bytesRemaining > 0) {
         DWORD bytesToWriteNow = (DWORD)FS_MIN(bytesRemaining, (size_t)0xFFFFFFFF);
         DWORD bytesWrittenNow;
+
+        if (pFileWin32->seekToEndOnWrite) {
+            fs_result result;
+
+            result = fs_file_seek_win32(pFile, 0, FS_SEEK_END);
+            if (result != FS_SUCCESS) {
+                *pBytesWritten = bytesToWrite - bytesRemaining;
+                return result;
+            }
+        }
 
         resultWin32 = WriteFile(pFileWin32->hFile, pRunningSrc, bytesToWriteNow, &bytesWrittenNow, NULL);
         if (resultWin32 == FS_FALSE) {
