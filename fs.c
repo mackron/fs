@@ -7162,6 +7162,20 @@ static fs_bool32 fs_is_win9x(void)
     #pragma warning(pop)
 #endif
 
+static fs_bool32 fs_directory_has_entries_win32(fs* pFS, const char* pPath)
+{
+    fs_iterator* pIterator;
+
+    for (pIterator = fs_backend_first(FS_BACKEND_WIN32, pFS, pPath, FS_NULL_TERMINATED); pIterator != NULL; pIterator = fs_backend_next(FS_BACKEND_WIN32, pIterator)) {
+        if (strcmp(pIterator->pName, ".") != 0 && strcmp(pIterator->pName, "..") != 0) {
+            fs_backend_free_iterator(FS_BACKEND_WIN32, pIterator);
+            return FS_TRUE;
+        }
+    }
+
+    return FS_FALSE;
+}
+
 static fs_result fs_remove_win32(fs* pFS, const char* pFilePath)
 {
     BOOL resultWin32;
@@ -7186,7 +7200,11 @@ static fs_result fs_remove_win32(fs* pFS, const char* pFilePath)
             } else if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
                 resultWin32 = RemoveDirectory(path.path);
                 if (resultWin32 == FS_FALSE) {
+                    error = GetLastError();
                     result = fs_result_from_GetLastError();
+                    if (error == ERROR_ACCESS_DENIED && fs_is_win9x() && fs_directory_has_entries_win32(pFS, pFilePath)) {
+                        result = FS_DIRECTORY_NOT_EMPTY;
+                    }
                 } else {
                     result = FS_SUCCESS;
                 }
