@@ -722,7 +722,9 @@ FS_API fs_result fs_result_from_GetLastError(void)
         case ERROR_FILENAME_EXCED_RANGE:   return FS_PATH_TOO_LONG;
         case ERROR_DIRECTORY:              return FS_NOT_DIRECTORY;
         case ERROR_DIR_NOT_EMPTY:          return FS_DIRECTORY_NOT_EMPTY;
+        #ifdef ERROR_FILE_TOO_LARGE
         case ERROR_FILE_TOO_LARGE:         return FS_TOO_BIG;
+        #endif
         case ERROR_DISK_FULL:              return FS_OUT_OF_RANGE;
         case ERROR_HANDLE_EOF:             return FS_AT_END;
         case ERROR_SEEK:                   return FS_BAD_SEEK;
@@ -6882,6 +6884,13 @@ const fs_backend* FS_BACKEND_POSIX = NULL;
 
 #if defined(_WIN32)
 #include <windows.h>
+
+#ifndef INVALID_FILE_ATTRIBUTES
+#define INVALID_FILE_ATTRIBUTES ((DWORD)-1)
+#endif
+#ifndef INVALID_SET_FILE_POINTER
+#define INVALID_SET_FILE_POINTER ((DWORD)-1)
+#endif
 
 #if defined(UNICODE) || defined(_UNICODE)
 #define fs_win32_char wchar_t
