@@ -27,8 +27,8 @@ if (result != FS_SUCCESS) {
 }
 ```
 
-The above code will initialize a `fs` object representing the system's regular file system. It uses
-stdio under the hood. Once this is set up you can load files:
+The above code will initialize a `fs` object representing the system's regular file system. Once
+this is set up you can load files:
 
 ```c
 fs_file* pFile;
