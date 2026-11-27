@@ -8468,6 +8468,32 @@ static int fs_mkstemp(char* pTemplate)
     }
     #endif
 }
+#else
+static fs_result fs_create_temp_win32(const char* pPath, int options)
+{
+    fs_result result;
+
+    if ((options & FS_MKTMP_DIR) != 0) {
+        if (CreateDirectoryA(pPath, NULL)) {
+            return FS_SUCCESS;
+        }
+    } else {
+        HANDLE hFile;
+
+        hFile = CreateFileA(pPath, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(hFile);
+            return FS_SUCCESS;
+        }
+    }
+
+    result = fs_result_from_GetLastError();
+    if (result == FS_ACCESS_DENIED && GetFileAttributesA(pPath) != INVALID_FILE_ATTRIBUTES) {
+        return FS_ALREADY_EXISTS;
+    }
+
+    return result;
+}
 #endif
 
 FS_API fs_result fs_mktmp(const char* pPrefix, char* pTmpPath, size_t tmpPathCap, int options)
@@ -8477,15 +8503,11 @@ FS_API fs_result fs_mktmp(const char* pPrefix, char* pTmpPath, size_t tmpPathCap
     const char* pPrefixDir;
     size_t prefixDirLen;
 
-    if (pTmpPath == NULL) {
+    if (pTmpPath == NULL || tmpPathCap == 0) {
         return FS_INVALID_ARGS;
     }
 
     pTmpPath[0] = '\0';  /* Safety. */
-
-    if (tmpPathCap == 0) {
-        return FS_INVALID_ARGS;
-    }
 
     if (pPrefix == NULL) {
         pPrefix = "";
@@ -8514,6 +8536,10 @@ FS_API fs_result fs_mktmp(const char* pPrefix, char* pTmpPath, size_t tmpPathCap
     baseDirLen = fs_sysdir(FS_SYSDIR_TEMP, pTmpPath, tmpPathCap);
     if (baseDirLen == 0) {
         return FS_ERROR;    /* Failed to retrieve the base temp directory. Cannot create a temp file. */
+    }
+
+    if (baseDirLen >= tmpPathCap) {
+        return FS_PATH_TOO_LONG;
     }
 
     /* Now we need to append the directory part of the prefix. */
@@ -8560,6 +8586,9 @@ FS_API fs_result fs_mktmp(const char* pPrefix, char* pTmpPath, size_t tmpPathCap
         ensure the output buffer is at least MAX_PATH (260) bytes long.
         */
         char pTmpPathWin[MAX_PATH];
+        UINT firstID;
+        UINT id;
+        fs_result result;
         size_t i;
 
         for (i = 0; pTmpPath[i] != '\0'; i += 1) {
@@ -8568,34 +8597,30 @@ FS_API fs_result fs_mktmp(const char* pPrefix, char* pTmpPath, size_t tmpPathCap
             }
         }
 
-        if (GetTempFileNameA(pTmpPath, pPrefixName, 0, pTmpPathWin) == 0) {
-            return fs_result_from_GetLastError();
-        }
-
-        /*
-        NOTE: At this point the operating system will have created the file. If any error occurs from here
-        we need to remember to delete it.
-        */
-
-        if (fs_strcpy_s(pTmpPath, tmpPathCap, pTmpPathWin) != 0) {
-            DeleteFileA(pTmpPathWin);
-            return FS_PATH_TOO_LONG;
-        }
-
-        /*
-        If we're creating a folder the process is to delete the file that the OS just created and create a new
-        folder in it's place.
-        */
-        if ((options & FS_MKTMP_DIR) != 0) {
-            /* We're creating a temp directory. Delete the file and create a folder in it's place. */
-            DeleteFileA(pTmpPathWin);
-
-            if (CreateDirectoryA(pTmpPathWin, NULL) == 0) {
+        firstID = (GetTickCount() % 65535) + 1;
+        id = firstID;
+        do {
+            if (GetTempFileNameA(pTmpPath, pPrefixName, id, pTmpPathWin) == 0) {
                 return fs_result_from_GetLastError();
             }
-        } else {
-            /* We're creating a temp file. The OS will have already created the file in GetTempFileNameA() so no need to create it explicitly. */
+
+            if (strlen(pTmpPathWin) >= tmpPathCap) {
+                return FS_PATH_TOO_LONG;
+            }
+
+            result = fs_create_temp_win32(pTmpPathWin, options);
+            if (result != FS_ALREADY_EXISTS) {
+                break;
+            }
+
+            id = (id % 65535) + 1;
+        } while (id != firstID);
+
+        if (result != FS_SUCCESS) {
+            return result;
         }
+
+        fs_strcpy(pTmpPath, pTmpPathWin);
 
         /* Finally we need to convert our back slashes to forward slashes. */
         for (i = 0; pTmpPath[i] != '\0'; i += 1) {
