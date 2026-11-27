@@ -341,10 +341,10 @@ archive should be compressed.
 -------------
 There is no ability to change the working directory in this library. Instead you can mount a
 physical directory to a virtual path, similar in concept to Unix operating systems. The difference,
-however, is that you can mount multiple directories to the same virtual path in which case a
-prioritization system will be used (only for reading - in write mode only a single mount is used).
-There are separate mount points for reading and writing. Below is an example of mounting for
-reading:
+however, is that you can mount multiple directories to the same virtual path. When opening in read
+mode a prioritization system will be used. When opening opening in write mode, only the highest
+priority mount will be attempted. There are separate mount points for reading and writing. Below is
+an example of mounting for reading:
 
 ```c
 fs_mount(pFS, "/some/actual/path", NULL, FS_READ);
@@ -556,6 +556,7 @@ Enumerated entries will be sorted by name in terms of `strcmp()`.
 Enumeration is not recursive. If you want to enumerate recursively you will need to do it manually.
 You can inspect the `directory` member of the `info` member in `fs_iterator` to determine if the
 entry is a directory.
+
 
 
 1.5. System Directories
