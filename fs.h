@@ -68,8 +68,8 @@ if (result != FS_SUCCESS) {
 
 In the code above, the number of bytes actually read is output to a variable. You can use this to
 determine if you've reached the end of the file. You can also check if the result is FS_AT_END. You
-can pass in null for the last parameter of `fs_file_read()` in which an error will be returned if
-the exact number of bytes requested could not be read.
+can pass in null for the last parameter of `fs_file_read()` in which case an error will be returned
+if the exact number of bytes requested could not be read.
 
 Writing works the same way as reading:
 
