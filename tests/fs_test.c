@@ -2137,41 +2137,54 @@ int fs_test_mounts_rename(fs_test* pTest)
 {
     fs_test_state* pTestState = (fs_test_state*)pTest->pUserData;
     fs_result result;
-    fs_file* pFile;
     fs_file_info fileInfo;
 
     /* First create a couple of test files. */
-    result = fs_file_open(pTestState->pFS, "rename/oldname1", FS_WRITE, &pFile);
+    result = fs_test_open_and_write_file(pTest, pTestState->pFS, "rename/oldname1", FS_WRITE, "one", 3);
     if (result != FS_SUCCESS) {
-        printf("%s: Failed to create oldname1.\n", pTest->name);
-        return FS_ERROR;
+        return result;
     }
 
-    fs_file_close(pFile);
-
-
-    result = fs_file_open(pTestState->pFS, "rename/oldname2", FS_WRITE, &pFile);
+    result = fs_test_open_and_write_file(pTest, pTestState->pFS, "rename/oldname2", FS_WRITE, "two", 3);
     if (result != FS_SUCCESS) {
-        printf("%s: Failed to create oldname2.\n", pTest->name);
-        return FS_ERROR;
+        return result;
     }
 
-    fs_file_close(pFile);
+    {
+        fs_result expected = FS_SUCCESS;
+        const char* pExpectedData = "two";
 
+        #if defined(FS_WIN32)
+        if (fs_is_win9x()) {
+            expected = FS_ALREADY_EXISTS;
+            pExpectedData = "one";
+        }
+        #endif
 
-    /*
-    Unfortunately the behavior of renaming a file to an existing one is not well defined between
-    backends. I'm going to skip this test.
-    */
-    #if 0
-    /* test that renaming the file to an existing one fails as expected. */
-    result = fs_rename(pTestState->pFS, "rename/oldname1", "rename/oldname2", 0);
-    if (result == FS_SUCCESS) { /* <-- Detail: This must be "==" and not "!=". */
-        printf("%s: Unexpected success when renaming oldname1 to oldname2.\n", pTest->name);
-        return FS_ERROR;
+        result = fs_rename(pTestState->pFS, "rename/oldname2", "rename/oldname1", 0);
+        if (result != expected) {
+            printf("%s: Rename to an existing file returned %d, expected %d.\n", pTest->name, result, expected);
+            return FS_ERROR;
+        }
+
+        if (result == FS_SUCCESS) {
+            result = fs_info(pTestState->pFS, "rename/oldname2", FS_READ, &fileInfo);
+            if (result != FS_DOES_NOT_EXIST) {
+                printf("%s: Expected the source path to be absent after replacement.\n", pTest->name);
+                return FS_ERROR;
+            }
+        } else {
+            result = fs_test_open_and_read_file(pTest, pTestState->pFS, "rename/oldname2", FS_READ, "two", 3);
+            if (result != FS_SUCCESS) {
+                return result;
+            }
+        }
+
+        result = fs_test_open_and_read_file(pTest, pTestState->pFS, "rename/oldname1", FS_READ, pExpectedData, 3);
+        if (result != FS_SUCCESS) {
+            return result;
+        }
     }
-    #endif
-
 
     /* Test a normal in-place rename (no moving) and confirm it actually exists. */
     result = fs_rename(pTestState->pFS, "rename/oldname1", "rename/newname", 0);

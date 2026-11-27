@@ -7233,9 +7233,13 @@ static fs_result fs_remove_win32(fs* pFS, const char* pFilePath)
     return result;
 }
 
+typedef BOOL (WINAPI * fs_MoveFileEx_proc)(const fs_win32_char* lpExistingFileName, const fs_win32_char* lpNewFileName, DWORD dwFlags);
+
 static fs_result fs_rename_win32(fs* pFS, const char* pOldPath, const char* pNewPath)
 {
-    BOOL resultWin32;
+    HMODULE hKernel32;
+    fs_MoveFileEx_proc pMoveFileEx = NULL;
+    BOOL resultWin32 = FALSE;
     fs_result result;
     fs_win32_path pathOld;
     fs_win32_path pathNew;
@@ -7251,7 +7255,39 @@ static fs_result fs_rename_win32(fs* pFS, const char* pOldPath, const char* pNew
         return result;
     }
 
-    resultWin32 = MoveFile(pathOld.path, pathNew.path);
+    /*
+    Windows 95, 98 and ME do not have MoveFileEx() which is what we require in order to have
+    similar semantics to POSIX with resepect to how replacing an existing file is handled. For
+    versions of Windows that do support MoveFileEx() we want to use that so we can have better
+    consistency with POSIX, but for older versions of Windows we will have no other option than
+    falling back to MoveFile() which will return an error when replacing a file.
+
+    Currently we're just dynamically getting the function pointer to MoveFileEx(). This doesn't
+    look great, but should work. I don't think bulk renaming is *that* common (?) so I'm not too
+    concerned about the performance implications at this very moment, but a future implementation
+    might want to consider storing the function pointer globally and using atomic loads and stores.
+    */
+    hKernel32 = GetModuleHandleA("kernel32.dll");
+    if (hKernel32 != NULL) {
+        #if defined(UNICODE) || defined(_UNICODE)
+            pMoveFileEx = (fs_MoveFileEx_proc)GetProcAddress(hKernel32, "MoveFileExW");
+        #else
+            pMoveFileEx = (fs_MoveFileEx_proc)GetProcAddress(hKernel32, "MoveFileExA");
+        #endif
+    }
+
+    if (pMoveFileEx != NULL) {
+        resultWin32 = pMoveFileEx(pathOld.path, pathNew.path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED);
+    }
+
+    if (pMoveFileEx == NULL || (resultWin32 == FALSE && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED)) {
+        #if defined(UNICODE) || defined(_UNICODE)
+            resultWin32 = MoveFileW(pathOld.path, pathNew.path);
+        #else
+            resultWin32 = MoveFileA(pathOld.path, pathNew.path);
+        #endif
+    }
+
     if (resultWin32 == FS_FALSE) {
         result = fs_result_from_GetLastError();
     }
@@ -7259,7 +7295,6 @@ static fs_result fs_rename_win32(fs* pFS, const char* pOldPath, const char* pNew
     fs_win32_path_uninit(&pathOld, fs_get_allocation_callbacks(pFS));
     fs_win32_path_uninit(&pathNew, fs_get_allocation_callbacks(pFS));
 
-    (void)pFS;
     return result;
 }
 

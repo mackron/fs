@@ -1831,7 +1831,7 @@ This function will rename or move a file or directory from one location to anoth
 consider write mount points unless the FS_IGNORE_MOUNTS flag is specified in the options parameter
 in which case the paths will be treated as real paths.
 
-This will fail with FS_DIFFERENT_DEVICE if the source and destination are on different devices.
+Moves between devices depend on the backend and the operating system.
 
 See fs_file_open() for information about the options flags.
 
