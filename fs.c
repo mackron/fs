@@ -4148,6 +4148,11 @@ static void fs_iterator_internal_resolve_public_members(fs_iterator_internal* pI
     pIterator->base.info    = pIterator->ppItems[pIterator->itemIndex]->info;
 }
 
+static fs_bool32 fs_is_dot_or_dotdot(const char* pName)
+{
+    return pName[0] == '.' && (pName[1] == '\0' || (pName[1] == '.' && pName[2] == '\0'));
+}
+
 static fs_iterator_internal* fs_iterator_internal_append(fs_iterator_internal* pIterator, fs_iterator* pOther, fs* pFS, int mode)
 {
     size_t newItemSize;
@@ -4158,14 +4163,12 @@ static fs_iterator_internal* fs_iterator_internal_append(fs_iterator_internal* p
     FS_ASSERT(pOther != NULL);
 
     /* Skip over any "." and ".." entries. */
-    if ((pOther->pName[0] == '.' && pOther->pName[1] == 0) || (pOther->pName[0] == '.' && pOther->pName[1] == '.' && pOther->pName[2] == 0)) {
+    if (fs_is_dot_or_dotdot(pOther->pName)) {
         return pIterator;
     }
 
-
     /* If we're in transparent mode, we don't want to add any archives. Instead we want to open them and iterate them recursively. */
     (void)mode;
-
 
     dataSize = sizeof(*pIterator);
     pointerSize = sizeof(fs_iterator_item*);
@@ -6774,6 +6777,17 @@ static int fs_iterator_update_info_posix(fs_iterator_posix* pIterator, const str
     return 0;
 }
 
+static struct dirent* fs_readdir_skip_dots_posix(DIR* pDir)
+{
+    struct dirent* pEntry;
+
+    do {
+        pEntry = readdir(pDir);
+    } while (pEntry != NULL && fs_is_dot_or_dotdot(pEntry->d_name));
+
+    return pEntry;
+}
+
 static void fs_free_iterator_posix(fs_iterator* pIterator);
 
 static fs_iterator* fs_first_posix(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
@@ -6831,7 +6845,7 @@ static fs_iterator* fs_first_posix(fs* pFS, const char* pDirectoryPath, size_t d
     }
 
     /* We now need to get information about the first file. */
-    info = readdir(pIteratorPosix->pDir);
+    info = fs_readdir_skip_dots_posix(pIteratorPosix->pDir);
     if (info == NULL) {
         closedir(pIteratorPosix->pDir);
         fs_free(pIteratorPosix, fs_get_allocation_callbacks(pFS));
@@ -6881,7 +6895,7 @@ static fs_iterator* fs_next_posix(fs_iterator* pIterator)
     size_t allocSize;
 
     /* We need to get information about the next file. */
-    info = readdir(pIteratorPosix->pDir);
+    info = fs_readdir_skip_dots_posix(pIteratorPosix->pDir);
     if (info == NULL) {
         fs_free_iterator_posix((fs_iterator*)pIteratorPosix);
         return NULL;    /* The end of the directory. */
