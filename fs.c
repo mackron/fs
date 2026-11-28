@@ -4148,30 +4148,11 @@ static void fs_iterator_internal_resolve_public_members(fs_iterator_internal* pI
     pIterator->base.info    = pIterator->ppItems[pIterator->itemIndex]->info;
 }
 
-static fs_iterator_item* fs_iterator_internal_find(fs_iterator_internal* pIterator, const char* pName, size_t nameLen)
-{
-    /*
-    We cannot use ppItems here because this function will be called before that has been set up. Instead we need
-    to use a cursor and run through each item linearly. This is unsorted.
-    */
-    size_t iItem;
-    size_t cursor = 0;
-
-    for (iItem = 0; iItem < pIterator->itemCount; iItem += 1) {
-        fs_iterator_item* pItem = (fs_iterator_item*)FS_OFFSET_PTR(pIterator, sizeof(fs_iterator_internal) + cursor);
-        if (pItem->nameLen == nameLen && fs_strncmp(fs_iterator_item_name(pItem), pName, pItem->nameLen) == 0) {
-            return pItem;
-        }
-
-        cursor += fs_iterator_item_sizeof(pItem->nameLen);
-    }
-
-    return NULL;
-}
-
 static fs_iterator_internal* fs_iterator_internal_append(fs_iterator_internal* pIterator, fs_iterator* pOther, fs* pFS, int mode)
 {
     size_t newItemSize;
+    size_t dataSize;
+    size_t pointerSize;
     fs_iterator_item* pNewItem;
 
     FS_ASSERT(pOther != NULL);
@@ -4186,30 +4167,33 @@ static fs_iterator_internal* fs_iterator_internal_append(fs_iterator_internal* p
     (void)mode;
 
 
-    /* Check if the item already exists. If so, skip it. */
+    dataSize = sizeof(*pIterator);
+    pointerSize = sizeof(fs_iterator_item*);
     if (pIterator != NULL) {
-        pNewItem = fs_iterator_internal_find(pIterator, pOther->pName, pOther->nameLen);
-        if (pNewItem != NULL) {
-            return pIterator;   /* Already exists. Skip it. */
+        dataSize = pIterator->dataSize;
+        if ((pIterator->itemCount % 2) != 0) {
+            pointerSize += sizeof(fs_iterator_item*);
         }
     }
 
-    /* At this point we're ready to append the item. */
     newItemSize = fs_iterator_item_sizeof(pOther->nameLen);
-    if (pIterator == NULL || pIterator->dataSize + newItemSize + sizeof(fs_iterator_item*) > pIterator->allocSize) {
+    if (pointerSize > FS_SIZE_MAX - dataSize || newItemSize > FS_SIZE_MAX - dataSize - pointerSize) {
+        return pIterator;
+    }
+
+    dataSize += newItemSize + pointerSize;
+    if (pIterator == NULL || dataSize > pIterator->allocSize) {
         fs_iterator_internal* pNewIterator;
         size_t newAllocSize;
 
         if (pIterator == NULL) {
             newAllocSize = 4096;
-            if (newAllocSize < (sizeof(*pIterator) + newItemSize + sizeof(fs_iterator_item*))) {
-                newAllocSize = (sizeof(*pIterator) + newItemSize + sizeof(fs_iterator_item*));
-            }
         } else {
             newAllocSize = pIterator->allocSize * 2;
-            if (newAllocSize < (pIterator->dataSize + newItemSize + sizeof(fs_iterator_item*))) {
-                newAllocSize = (pIterator->dataSize + newItemSize + sizeof(fs_iterator_item*));
-            }
+        }
+
+        if (newAllocSize < dataSize) {
+            newAllocSize = dataSize;
         }
 
         pNewIterator = (fs_iterator_internal*)fs_realloc(pIterator, newAllocSize, fs_get_allocation_callbacks(pFS));
@@ -4219,7 +4203,6 @@ static fs_iterator_internal* fs_iterator_internal_append(fs_iterator_internal* p
 
         if (pIterator == NULL) {
             FS_ZERO_MEMORY(pNewIterator, sizeof(fs_iterator_internal));
-            pNewIterator->dataSize = sizeof(fs_iterator_internal);
         }
 
         pIterator = pNewIterator;
@@ -4233,22 +4216,18 @@ static fs_iterator_internal* fs_iterator_internal_append(fs_iterator_internal* p
     pNewItem->info    = pOther->info;
 
     pIterator->itemDataSize += newItemSize;
-    pIterator->dataSize     += newItemSize + sizeof(fs_iterator_item*);
+    pIterator->dataSize      = dataSize;
     pIterator->itemCount    += 1;
 
     return pIterator;
 }
 
 
-static int fs_iterator_item_compare(void* pUserData, const void* pA, const void* pB)
+static int fs_iterator_item_compare(fs_iterator_item* pItemA, fs_iterator_item* pItemB)
 {
-    fs_iterator_item* pItemA = *(fs_iterator_item**)pA;
-    fs_iterator_item* pItemB = *(fs_iterator_item**)pB;
     const char* pNameA = fs_iterator_item_name(pItemA);
     const char* pNameB = fs_iterator_item_name(pItemB);
     int compareResult;
-
-    (void)pUserData;
 
     compareResult = fs_strncmp(pNameA, pNameB, FS_MIN(pItemA->nameLen, pItemB->nameLen));
     if (compareResult == 0) {
@@ -4262,9 +4241,51 @@ static int fs_iterator_item_compare(void* pUserData, const void* pA, const void*
     return compareResult;
 }
 
-static void fs_iterator_internal_sort(fs_iterator_internal* pIterator)
+static size_t fs_iterator_items_sort_and_deduplicate(fs_iterator_item** ppItems, size_t count, fs_iterator_item** ppScratch)
 {
-    fs_sort(pIterator->ppItems, pIterator->itemCount, sizeof(fs_iterator_item*), fs_iterator_item_compare, NULL);
+    size_t mid;
+    fs_iterator_item** ppRight;
+    size_t leftCount;
+    size_t rightCount;
+    size_t iLeft = 0;
+    size_t iRight = 0;
+    size_t iOut = 0;
+
+    if (count <= 1) {
+        return count;
+    }
+
+    mid = count / 2;
+    ppRight = ppItems + mid;
+    leftCount  = fs_iterator_items_sort_and_deduplicate(ppItems, mid, ppScratch);
+    rightCount = fs_iterator_items_sort_and_deduplicate(ppRight, count - mid, ppScratch);
+
+    if (leftCount == mid && fs_iterator_item_compare(ppItems[leftCount - 1], ppRight[0]) < 0) {
+        return leftCount + rightCount;
+    }
+
+    FS_COPY_MEMORY(ppScratch, ppItems, leftCount * sizeof(*ppItems));
+    while (iLeft < leftCount && iRight < rightCount) {
+        int order;
+
+        order = fs_iterator_item_compare(ppScratch[iLeft], ppRight[iRight]);
+        if (order <= 0) {
+            ppItems[iOut++] = ppScratch[iLeft++];
+            if (order == 0) {
+                iRight += 1;
+            }
+        } else {
+            ppItems[iOut++] = ppRight[iRight++];
+        }
+    }
+
+    if (iLeft < leftCount) {
+        FS_COPY_MEMORY(ppItems + iOut, ppScratch + iLeft, (leftCount - iLeft) * sizeof(*ppItems));
+    } else if (ppItems + iOut != ppRight + iRight) {
+        FS_MOVE_MEMORY(ppItems + iOut, ppRight + iRight, (rightCount - iRight) * sizeof(*ppItems));
+    }
+
+    return iOut + (leftCount - iLeft) + (rightCount - iRight);
 }
 
 static fs_iterator_internal* fs_iterator_internal_gather(fs_iterator_internal* pIterator, const fs_backend* pBackend, fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
@@ -4553,7 +4574,7 @@ FS_API fs_iterator* fs_first_ex(fs* pFS, const char* pDirectoryPath, size_t dire
     }
 
     /* Set up pointers. The list of pointers is located at the end of the array. */
-    pIterator->ppItems = (fs_iterator_item**)FS_OFFSET_PTR(pIterator, pIterator->dataSize - (pIterator->itemCount * sizeof(fs_iterator_item*)));
+    pIterator->ppItems = (fs_iterator_item**)FS_OFFSET_PTR(pIterator, sizeof(*pIterator) + pIterator->itemDataSize);
 
     cursor = 0;
     for (iItem = 0; iItem < pIterator->itemCount; iItem += 1) {
@@ -4562,7 +4583,7 @@ FS_API fs_iterator* fs_first_ex(fs* pFS, const char* pDirectoryPath, size_t dire
     }
 
     /* We want to sort items in the iterator to make it consistent across platforms. */
-    fs_iterator_internal_sort(pIterator);
+    pIterator->itemCount = fs_iterator_items_sort_and_deduplicate(pIterator->ppItems, pIterator->itemCount, pIterator->ppItems + pIterator->itemCount);
 
     /* Post-processing setup. */
     pIterator->base.pFS  = pFS;
