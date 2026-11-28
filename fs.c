@@ -7926,6 +7926,45 @@ static fs_iterator* fs_iterator_win32_resolve(fs_iterator_win32* pIteratorWin32,
     return (fs_iterator*)pNewIteratorWin32;
 }
 
+
+#define FS_FindExInfoBasic          1
+#define FS_FindExSearchNameMatch    0
+
+typedef HANDLE (WINAPI * fs_FindFirstFileEx_proc)(const fs_win32_char* lpFileName, int fInfoLevelId, void* lpFindFileData, int fSearchOp, void* lpSearchFilter, DWORD dwAdditionalFlags);
+
+static HANDLE fs_find_first_file_win32(const fs_win32_char* pPath, WIN32_FIND_DATA* pFD)
+{
+    HMODULE hKernel32;
+    fs_FindFirstFileEx_proc pFindFirstFileEx = NULL;
+
+    /*
+    It's more efficient to use FindFirstFileEx() with FindExInfoBasic over FindFirstFile() because
+    that skips over short file names which we don't use. The problem with this is that FindExInfoBasic
+    is not supported on older versions of Windows which we need to support. To deal with this we will
+    dynamically get the function pointer and fall back to FindFirstFile() when it's unavailable or
+    the call fails.
+    */
+    hKernel32 = GetModuleHandleA("kernel32.dll");
+    if (hKernel32 != NULL) {
+        #if defined(UNICODE) || defined(_UNICODE)
+            pFindFirstFileEx = (fs_FindFirstFileEx_proc)(fs_uintptr)GetProcAddress(hKernel32, "FindFirstFileExW");
+        #else
+            pFindFirstFileEx = (fs_FindFirstFileEx_proc)(fs_uintptr)GetProcAddress(hKernel32, "FindFirstFileExA");
+        #endif
+    }
+
+    if (pFindFirstFileEx != NULL) {
+        HANDLE hFind;
+
+        hFind = pFindFirstFileEx(pPath, FS_FindExInfoBasic, pFD, FS_FindExSearchNameMatch, NULL, 0);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            return hFind;
+        }
+    }
+
+    return FindFirstFile(pPath, pFD);
+}
+
 static fs_iterator* fs_first_win32(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
 {
     fs_iterator* pIterator;
@@ -7962,7 +8001,7 @@ static fs_iterator* fs_first_win32(fs* pFS, const char* pDirectoryPath, size_t d
         return NULL;
     }
 
-    hFind = FindFirstFile(query.path, &fd);
+    hFind = fs_find_first_file_win32(query.path, &fd);
     fs_win32_path_uninit(&query, fs_get_allocation_callbacks(pFS));
 
     if (hFind == INVALID_HANDLE_VALUE) {
