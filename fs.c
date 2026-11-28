@@ -1767,7 +1767,7 @@ static fs_result fs_backend_file_duplicate(const fs_backend* pBackend, fs_file* 
     }
 }
 
-static fs_iterator* fs_backend_first(const fs_backend* pBackend, fs* pFS, const char* pDirectoryPath, size_t directoryPathLen)
+static fs_iterator* fs_backend_first(const fs_backend* pBackend, fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
 {
     FS_ASSERT(pBackend != NULL);
 
@@ -1776,7 +1776,7 @@ static fs_iterator* fs_backend_first(const fs_backend* pBackend, fs* pFS, const 
     } else {
         fs_iterator* pIterator;
         
-        pIterator = pBackend->first(pFS, pDirectoryPath, directoryPathLen);
+        pIterator = pBackend->first(pFS, pDirectoryPath, directoryPathLen, mode);
         
         /* Just make double sure the FS information is set in case the backend doesn't do it. */
         if (pIterator != NULL) {
@@ -3431,7 +3431,7 @@ static fs_result fs_open_or_info_from_archive(fs* pFS, const char* pFilePath, in
             */
             fs_iterator* pIterator;
 
-            for (pIterator = fs_backend_first(fs_get_backend_or_default(pFS), pFS, iFilePathSeg.pFullPath, iFilePathSeg.segmentOffset + iFilePathSeg.segmentLength); pIterator != NULL; pIterator = fs_backend_next(fs_get_backend_or_default(pFS), pIterator)) {
+            for (pIterator = fs_backend_first(fs_get_backend_or_default(pFS), pFS, iFilePathSeg.pFullPath, iFilePathSeg.segmentOffset + iFilePathSeg.segmentLength, FS_ONLY_BASIC_INFO); pIterator != NULL; pIterator = fs_backend_next(fs_get_backend_or_default(pFS), pIterator)) {
                 for (result = fs_first_registered_backend(pFS, &iBackend); result == FS_SUCCESS; result = fs_next_registered_backend(&iBackend)) {
                     if (fs_path_extension_equal(pIterator->pName, pIterator->nameLen, iBackend.pExtension, iBackend.extensionLen)) {
                         /* Looks like an archive. We can load this one up and try opening from it. */
@@ -4296,7 +4296,7 @@ static fs_iterator_internal* fs_iterator_internal_gather(fs_iterator_internal* p
     FS_ASSERT(pBackend != NULL);
 
     /* Regular files take priority. */
-    for (pInnerIterator = fs_backend_first(pBackend, pFS, pDirectoryPath, directoryPathLen); pInnerIterator != NULL; pInnerIterator = fs_backend_next(pBackend, pInnerIterator)) {
+    for (pInnerIterator = fs_backend_first(pBackend, pFS, pDirectoryPath, directoryPathLen, mode); pInnerIterator != NULL; pInnerIterator = fs_backend_next(pBackend, pInnerIterator)) {
         pIterator = fs_iterator_internal_append(pIterator, pInnerIterator, pFS, mode);
     }
 
@@ -4415,7 +4415,7 @@ static fs_iterator_internal* fs_iterator_internal_gather(fs_iterator_internal* p
                 To do this we opaquely iterate over each file in the currently iterated file path. If any of these
                 files are recognized as archives, we'll load up that archive and then try iterating from there.
                 */
-                for (pInnerIterator = fs_backend_first(pBackend, pFS, iDirPathSeg.pFullPath, iDirPathSeg.segmentOffset + iDirPathSeg.segmentLength); pInnerIterator != NULL; pInnerIterator = fs_backend_next(pBackend, pInnerIterator)) {
+                for (pInnerIterator = fs_backend_first(pBackend, pFS, iDirPathSeg.pFullPath, iDirPathSeg.segmentOffset + iDirPathSeg.segmentLength, mode | FS_ONLY_BASIC_INFO); pInnerIterator != NULL; pInnerIterator = fs_backend_next(pBackend, pInnerIterator)) {
                     for (backendIteratorResult = fs_first_registered_backend(pFS, &iBackend); backendIteratorResult == FS_SUCCESS; backendIteratorResult = fs_next_registered_backend(&iBackend)) {
                         if (fs_path_extension_equal(pInnerIterator->pName, pInnerIterator->nameLen, iBackend.pExtension, iBackend.extensionLen)) {
                             /* Looks like an archive. We can load this one up and try iterating from it. */
@@ -5693,7 +5693,7 @@ static fs_result fs_serialize_directory(fs* pFS, const char* pDirectoryPath, con
 
     FS_ASSERT(pTOCEntryCount != NULL);
 
-    for (pIterator = fs_first(pFS, pDirectoryPath, options); pIterator != NULL; pIterator = fs_next(pIterator)) {
+    for (pIterator = fs_first(pFS, pDirectoryPath, options | FS_ONLY_BASIC_INFO); pIterator != NULL; pIterator = fs_next(pIterator)) {
         fs_string path = fs_string_new();
         int pathLen;
 
@@ -6704,6 +6704,7 @@ typedef struct fs_iterator_posix
     DIR* pDir;
     char* pFullFilePath;        /* Points to the end of the structure. */
     size_t directoryPathLen;    /* The length of the directory section. */
+    int mode;
 } fs_iterator_posix;
 
 #if defined(FS_NO_FSTATAT)
@@ -6730,13 +6731,55 @@ static int fs_stat_iterator_posix(fs_iterator_posix* pIterator, struct stat* pIn
     return fs_stat_path_posix(pIterator->pFullFilePath, pInfo);
 }
 
+static int fs_iterator_update_info_posix(fs_iterator_posix* pIterator, const struct dirent* pEntry)
+{
+    struct stat statInfo;
+
+    /* Try a fast path if we need only basic info. */
+    if ((pIterator->mode & FS_ONLY_BASIC_INFO) != 0) {
+        #if defined(DT_UNKNOWN) && defined(DT_DIR) && defined(DT_LNK)
+        {
+            mode_t type = pEntry->d_type;
+
+            #if defined(FS_NO_LSTAT)
+            {
+                if (pEntry->d_type == DT_LNK) {
+                    type = DT_UNKNOWN;
+                }
+            }
+            #endif
+
+            if (type != DT_UNKNOWN) {
+                FS_ZERO_OBJECT(&pIterator->iterator.info);
+                pIterator->iterator.info.directory = pEntry->d_type == DT_DIR;
+                pIterator->iterator.info.symlink   = pEntry->d_type == DT_LNK;
+
+                return 0;
+            }
+        }
+        #else
+        {
+            /* No compile time support for a fast path. */
+            (void)pEntry;
+        }
+        #endif
+    }
+
+    /* Slow path. Retrieve all information. */
+    if (fs_stat_iterator_posix(pIterator, &statInfo) != 0) {
+        return -1;
+    }
+
+    pIterator->iterator.info = fs_file_info_from_stat_posix(&statInfo);
+    return 0;
+}
+
 static void fs_free_iterator_posix(fs_iterator* pIterator);
 
-static fs_iterator* fs_first_posix(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen)
+static fs_iterator* fs_first_posix(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
 {
     fs_iterator_posix* pIteratorPosix;
     struct dirent* info;
-    struct stat statInfo;
     size_t fileNameLen;
 
     /*
@@ -6774,6 +6817,7 @@ static fs_iterator* fs_first_posix(fs* pFS, const char* pDirectoryPath, size_t d
     /* Point pFullFilePath to the end of structure to where the path is located. */
     pIteratorPosix->pFullFilePath = (char*)pIteratorPosix + sizeof(*pIteratorPosix);
     pIteratorPosix->directoryPathLen = directoryPathLen;
+    pIteratorPosix->mode = mode;
 
     /* We can now copy over the directory path. This will null terminate the path which will allow us to call opendir(). */
     fs_strncpy_s(pIteratorPosix->pFullFilePath, directoryPathLen + 1, pDirectoryPath, directoryPathLen);
@@ -6821,13 +6865,11 @@ static fs_iterator* fs_first_posix(fs* pFS, const char* pDirectoryPath, size_t d
     pIteratorPosix->iterator.nameLen = fileNameLen;
 
     /* We can now get the file information. */
-    if (fs_stat_iterator_posix(pIteratorPosix, &statInfo) != 0) {
+    if (fs_iterator_update_info_posix(pIteratorPosix, info) != 0) {
         closedir(pIteratorPosix->pDir);
         fs_free(pIteratorPosix, fs_get_allocation_callbacks(pFS));
         return NULL;
     }
-
-    pIteratorPosix->iterator.info = fs_file_info_from_stat_posix(&statInfo);
 
     return (fs_iterator*)pIteratorPosix;
 }
@@ -6836,7 +6878,6 @@ static fs_iterator* fs_next_posix(fs_iterator* pIterator)
 {
     fs_iterator_posix* pIteratorPosix = (fs_iterator_posix*)pIterator;
     struct dirent* info;
-    struct stat statInfo;
     size_t fileNameLen;
 
     /* We need to get information about the next file. */
@@ -6868,12 +6909,10 @@ static fs_iterator* fs_next_posix(fs_iterator* pIterator)
     pIteratorPosix->iterator.nameLen = fileNameLen;
 
     /* We can now get the file information. */
-    if (fs_stat_iterator_posix(pIteratorPosix, &statInfo) != 0) {
+    if (fs_iterator_update_info_posix(pIteratorPosix, info) != 0) {
         fs_free_iterator_posix((fs_iterator*)pIteratorPosix);
         return NULL;
     }
-
-    pIteratorPosix->iterator.info = fs_file_info_from_stat_posix(&statInfo);
 
     return (fs_iterator*)pIteratorPosix;
 }
@@ -7220,7 +7259,7 @@ static fs_bool32 fs_directory_has_entries_win32(fs* pFS, const char* pPath)
 {
     fs_iterator* pIterator;
 
-    for (pIterator = fs_backend_first(FS_BACKEND_WIN32, pFS, pPath, FS_NULL_TERMINATED); pIterator != NULL; pIterator = fs_backend_next(FS_BACKEND_WIN32, pIterator)) {
+    for (pIterator = fs_backend_first(FS_BACKEND_WIN32, pFS, pPath, FS_NULL_TERMINATED, FS_ONLY_BASIC_INFO); pIterator != NULL; pIterator = fs_backend_next(FS_BACKEND_WIN32, pIterator)) {
         if (strcmp(pIterator->pName, ".") != 0 && strcmp(pIterator->pName, "..") != 0) {
             fs_backend_free_iterator(FS_BACKEND_WIN32, pIterator);
             return FS_TRUE;
@@ -7866,13 +7905,15 @@ static fs_iterator* fs_iterator_win32_resolve(fs_iterator_win32* pIteratorWin32,
     return (fs_iterator*)pNewIteratorWin32;
 }
 
-static fs_iterator* fs_first_win32(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen)
+static fs_iterator* fs_first_win32(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
 {
     fs_iterator* pIterator;
     HANDLE hFind;
     WIN32_FIND_DATA fd;
     fs_result result;
     fs_win32_path query;
+
+    (void)mode;
 
     /* An empty path means the current directory. Win32 will want us to specify "." in this case. */
     if (pDirectoryPath == NULL || pDirectoryPath[0] == '\0') {

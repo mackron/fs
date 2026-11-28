@@ -381,7 +381,7 @@ static fs_result fs_file_duplicate_sub(fs_file* pFile, fs_file* pDuplicatedFile)
     return fs_file_duplicate(pSubFSFile->pActualFile, &pSubFSFileDuplicated->pActualFile);
 }
 
-static fs_iterator* fs_first_sub(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen)
+static fs_iterator* fs_first_sub(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
 {
     fs_result result;
     fs_sub* pSubFS;
@@ -396,7 +396,7 @@ static fs_iterator* fs_first_sub(fs* pFS, const char* pDirectoryPath, size_t dir
         return NULL;
     }
 
-    pIterator = fs_first_ex(pSubFS->pOwnerFS, subPath.pFullPath, subPath.fullPathLen, 0);   /* TODO: Should we make the mode configurable somehow? Maybe an option in fs_sub_config? */
+    pIterator = fs_first_ex(pSubFS->pOwnerFS, subPath.pFullPath, subPath.fullPathLen, mode & FS_ONLY_BASIC_INFO);   /* TODO: Should we make the mode configurable somehow? Maybe an option in fs_sub_config? */
     fs_sub_path_uninit(&subPath, fs_get_allocation_callbacks(pFS));
 
     return pIterator;

@@ -1254,11 +1254,13 @@ static fs_iterator* fs_first_mem_nolock(fs* pFS, const char* pDirectoryPath, siz
     return (fs_iterator*)pIterator;
 }
 
-static fs_iterator* fs_first_mem(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen)
+static fs_iterator* fs_first_mem(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
 {
     fs_mem* pMem;
     fs_iterator* pIterator;
-    
+
+    (void)mode;
+
     pMem = (fs_mem*)fs_get_backend_data(pFS);
 
     fs_mem_lock(pMem);

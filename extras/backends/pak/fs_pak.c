@@ -484,7 +484,7 @@ static void fs_iterator_resolve_pak(fs_iterator_pak* pIteratorPak)
     }
 }
 
-FS_API fs_iterator* fs_first_pak(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen)
+FS_API fs_iterator* fs_first_pak(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
 {
     /*
     PAK files only list files. They do not include any explicit directory entries. We'll therefore need
@@ -495,6 +495,8 @@ FS_API fs_iterator* fs_first_pak(fs* pFS, const char* pDirectoryPath, size_t dir
     fs_iterator_pak* pIteratorPak;
     fs_uint32 tocIndex;
     fs_uint32 itemCap = 16;
+
+    (void)mode;
 
     pPak = (fs_pak*)fs_get_backend_data(pFS);
     FS_PAK_ASSERT(pPak != NULL);

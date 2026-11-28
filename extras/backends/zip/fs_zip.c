@@ -2509,7 +2509,7 @@ reallocations during realloc().
 */
 #define FS_ZIP_MIN_ITERATOR_ALLOCATION_SIZE 1024
 
-FS_API fs_iterator* fs_first_zip(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen)
+FS_API fs_iterator* fs_first_zip(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
 {
     fs_zip* pZip;
     fs_iterator_zip* pIterator;
@@ -2519,6 +2519,8 @@ FS_API fs_iterator* fs_first_zip(fs* pFS, const char* pDirectoryPath, size_t dir
     char* pDirectoryPathCleanHeap = NULL;
     char* pDirectoryPathClean;
     int directoryPathCleanLen;
+
+    (void)mode;
 
     pZip = (fs_zip*)fs_get_backend_data(pFS);
     FS_ZIP_ASSERT(pZip != NULL);

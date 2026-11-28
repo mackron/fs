@@ -1477,7 +1477,11 @@ Open Mode Flags
 #define FS_MKTMP_DIR                0x2000  /* Used by: fs_mktmp() */
 #define FS_MKTMP_FILE               0x4000  /* Used by: fs_mktmp() */
 
-#define FS_NO_INCREMENT_REFCOUNT    0x8000  /* Do not use. Internal use only. Used with fs_open_archive_ex() internally. */
+#define FS_ONLY_BASIC_INFO          0x8000  /* Used by: fs_first() */
+
+#define FS_NO_INCREMENT_REFCOUNT    0x10000 /* Do not use. Internal use only. Used with fs_open_archive_ex() internally. */
+
+
 
 
 /* Garbage collection policies.*/
@@ -1604,7 +1608,7 @@ struct fs_backend
     fs_result    (* file_truncate   )(fs_file* pFile);
     fs_result    (* file_info       )(fs_file* pFile, fs_file_info* pInfo);
     fs_result    (* file_duplicate  )(fs_file* pFile, fs_file* pDuplicate);                                  /* Duplicate the file handle. */
-    fs_iterator* (* first           )(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen);
+    fs_iterator* (* first           )(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode);  /* "mode" can be ignored. */
     fs_iterator* (* next            )(fs_iterator* pIterator);  /* <-- Must return null when there are no more files. In this case, free_iterator must be called internally. */
     void         (* free_iterator   )(fs_iterator* pIterator);  /* <-- Free the `fs_iterator` object here since `first` and `next` were the ones who allocated it. Also do any uninitialization routines. */
 };
@@ -2762,7 +2766,8 @@ directoryPathLen : (in)
     null-terminated.
 
 mode : (in)
-    Options for the iterator. See `fs_file_open()` for a description of the available flags.
+    Options for the iterator. See `fs_file_open()` and `fs_first()` for a description of the
+    available flags.
 
 
 Return Value
@@ -2796,7 +2801,14 @@ pDirectoryPath : (in)
     The path to the directory to iterate. Must not be NULL.
 
 mode : (in)
-    Options for the iterator. See `fs_file_open()` for a description of the available flags.
+    Options for the iterator. See `fs_file_open()` for a description of the available flags. In
+    addition to the flags available to `fs_file_open()`, the following iteration-specific flags are
+    available:
+        FS_ONLY_BASIC_INFO
+            The caller cares only about the name and type (directory or file) of each entry. This
+            acts a hint to the backend to allow it to do an optimized iteration. You are not
+            required to use this flag, and backends might ignore it. Linux will use it, but Windows
+            will ignore it.
 
 
 Return Value
