@@ -6706,6 +6706,30 @@ typedef struct fs_iterator_posix
     size_t directoryPathLen;    /* The length of the directory section. */
 } fs_iterator_posix;
 
+#if defined(FS_NO_FSTATAT)
+    #undef FS_HAS_FSTATAT
+#elif !defined(FS_HAS_FSTATAT) && defined(_POSIX_VERSION) && _POSIX_VERSION >= 200809L && defined(AT_SYMLINK_NOFOLLOW)
+    #define FS_HAS_FSTATAT
+#endif
+
+static int fs_stat_iterator_posix(fs_iterator_posix* pIterator, struct stat* pInfo)
+{
+#if defined(FS_HAS_FSTATAT)
+    int fd;
+
+    fd = dirfd(pIterator->pDir);
+    if (fd >= 0) {
+        #if defined(FS_NO_LSTAT)
+            return fstatat(fd, pIterator->iterator.pName, pInfo, 0);
+        #else
+            return fstatat(fd, pIterator->iterator.pName, pInfo, AT_SYMLINK_NOFOLLOW);
+        #endif
+    }
+#endif
+
+    return fs_stat_path_posix(pIterator->pFullFilePath, pInfo);
+}
+
 static void fs_free_iterator_posix(fs_iterator* pIterator);
 
 static fs_iterator* fs_first_posix(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen)
@@ -6797,7 +6821,7 @@ static fs_iterator* fs_first_posix(fs* pFS, const char* pDirectoryPath, size_t d
     pIteratorPosix->iterator.nameLen = fileNameLen;
 
     /* We can now get the file information. */
-    if (fs_stat_path_posix(pIteratorPosix->pFullFilePath, &statInfo) != 0) {
+    if (fs_stat_iterator_posix(pIteratorPosix, &statInfo) != 0) {
         closedir(pIteratorPosix->pDir);
         fs_free(pIteratorPosix, fs_get_allocation_callbacks(pFS));
         return NULL;
@@ -6844,7 +6868,7 @@ static fs_iterator* fs_next_posix(fs_iterator* pIterator)
     pIteratorPosix->iterator.nameLen = fileNameLen;
 
     /* We can now get the file information. */
-    if (fs_stat_path_posix(pIteratorPosix->pFullFilePath, &statInfo) != 0) {
+    if (fs_stat_iterator_posix(pIteratorPosix, &statInfo) != 0) {
         fs_free_iterator_posix((fs_iterator*)pIteratorPosix);
         return NULL;
     }
