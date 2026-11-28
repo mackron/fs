@@ -6858,7 +6858,7 @@ static fs_iterator* fs_first_posix(fs* pFS, const char* pDirectoryPath, size_t d
     /* Memory has been allocated. Copy over the separating slash and file name. */
     pIteratorPosix->pFullFilePath = (char*)pIteratorPosix + sizeof(*pIteratorPosix);
     pIteratorPosix->pFullFilePath[directoryPathLen] = '/';
-    fs_strcpy(pIteratorPosix->pFullFilePath + directoryPathLen + 1, info->d_name);
+    FS_COPY_MEMORY(pIteratorPosix->pFullFilePath + directoryPathLen + 1, info->d_name, fileNameLen + 1);
 
     /* The pFileName member of the base iterator needs to be set to the file name. */
     pIteratorPosix->iterator.pName   = pIteratorPosix->pFullFilePath + directoryPathLen + 1;
@@ -6902,7 +6902,7 @@ static fs_iterator* fs_next_posix(fs_iterator* pIterator)
 
     /* Memory has been allocated. Copy over the file name. */
     pIteratorPosix->pFullFilePath = (char*)pIteratorPosix + sizeof(*pIteratorPosix);
-    fs_strcpy(pIteratorPosix->pFullFilePath + pIteratorPosix->directoryPathLen + 1, info->d_name);
+    FS_COPY_MEMORY(pIteratorPosix->pFullFilePath + pIteratorPosix->directoryPathLen + 1, info->d_name, fileNameLen + 1);
 
     /* The pFileName member of the base iterator needs to be set to the file name. */
     pIteratorPosix->iterator.pName   = pIteratorPosix->pFullFilePath + pIteratorPosix->directoryPathLen + 1;
@@ -7895,7 +7895,7 @@ static fs_iterator* fs_iterator_win32_resolve(fs_iterator_win32* pIteratorWin32,
     }
     #else
     {
-        fs_strcpy((char*)pNewIteratorWin32->iterator.pName, pFD->cFileName);  /* const-cast is safe here. */
+        FS_COPY_MEMORY((char*)pNewIteratorWin32->iterator.pName, pFD->cFileName, (size_t)nameLenIncludingNullTerminator);  /* const-cast is safe here. */
     }
     #endif
 
