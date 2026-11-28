@@ -7977,6 +7977,8 @@ HRESULT fs_get_executable_directory_win32(char* pPath)
     return S_OK;
 }
 
+typedef BOOL (WINAPI * fs_SHGetSpecialFolderPathA_proc)(HWND hwnd, LPSTR pszPath, int csidl, BOOL fCreate);
+
 /*
 A simple wrapper to get a folder path. Mainly used to hide away some messy compatibility workarounds
 for different versions of Windows.
@@ -7985,7 +7987,9 @@ The `pPath` pointer must be large enough to store at least 260 characters.
 */
 HRESULT fs_get_folder_path_win32(char* pPath, int nFolder)
 {
-    HRESULT hr = E_FAIL;
+    HMODULE hShell32;
+    fs_SHGetSpecialFolderPathA_proc pSHGetSpecialFolderPathA;
+    HRESULT hr = E_NOTIMPL;
 
     FS_ASSERT(pPath != NULL);
 
@@ -8000,28 +8004,32 @@ HRESULT fs_get_folder_path_win32(char* pPath, int nFolder)
         SHGetFolderPathA(NULL, nFolder, NULL, SHGFP_TYPE_CURRENT, pPath);
 
     If that also stops working, we would need to use the Known Folder API which I'm unfamiliar with.
-    */
 
-    if (!SHGetSpecialFolderPathA(NULL, pPath, nFolder, 0)) {
-        /*
-        If this fails it could be because we're calling this from an old version of Windows. We'll
-        check for known folder types and do a fall back.
-        */
-        if (nFolder == CSIDL_LOCAL_APPDATA) {
-            if (SHGetSpecialFolderPathA(NULL, pPath, CSIDL_APPDATA, 0)) {
+    A further complication with this is that SHGetSpecialFolderPathA() is not available with stock
+    versions of Windows 95 (it was added later through an update). This will not do! We will need
+    to dynamically load the function and check its availability. This is messy because we currently
+    dynamically load "shell32.dll" every time this function is called. An improvement to this would
+    be to use an atomic load and only load the library if it's non-NULL, then use a CAS to store
+    the handle, with the loser calling FreeLibrary().
+    */
+    hShell32 = LoadLibraryA("shell32.dll");
+    if (hShell32 != NULL) {
+        pSHGetSpecialFolderPathA = (fs_SHGetSpecialFolderPathA_proc)GetProcAddress(hShell32, "SHGetSpecialFolderPathA");
+        if (pSHGetSpecialFolderPathA != NULL) {
+            if (pSHGetSpecialFolderPathA(NULL, pPath, nFolder, FALSE)) {
+                hr = S_OK;
+            } else if (nFolder == CSIDL_LOCAL_APPDATA && pSHGetSpecialFolderPathA(NULL, pPath, CSIDL_APPDATA, FALSE)) {
                 hr = S_OK;
             } else {
-                hr = fs_get_executable_directory_win32(pPath);
+                hr = E_FAIL;
             }
-        } else if (nFolder == CSIDL_PROFILE) {
-            /*
-            Old versions of Windows don't really have the notion of a user folder. In this case
-            we'll just use the executable directory.
-            */
-            hr = fs_get_executable_directory_win32(pPath);
         }
-    } else {
-        hr = S_OK;
+
+        FreeLibrary(hShell32);
+    }
+
+    if (FAILED(hr) && (nFolder == CSIDL_PROFILE || nFolder == CSIDL_LOCAL_APPDATA || (nFolder == CSIDL_APPDATA && hr == E_NOTIMPL))) {
+        return fs_get_executable_directory_win32(pPath);
     }
 
     return hr;
