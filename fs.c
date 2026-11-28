@@ -7270,9 +7270,9 @@ static fs_result fs_rename_win32(fs* pFS, const char* pOldPath, const char* pNew
     hKernel32 = GetModuleHandleA("kernel32.dll");
     if (hKernel32 != NULL) {
         #if defined(UNICODE) || defined(_UNICODE)
-            pMoveFileEx = (fs_MoveFileEx_proc)GetProcAddress(hKernel32, "MoveFileExW");
+            pMoveFileEx = (fs_MoveFileEx_proc)(fs_uintptr)GetProcAddress(hKernel32, "MoveFileExW");
         #else
-            pMoveFileEx = (fs_MoveFileEx_proc)GetProcAddress(hKernel32, "MoveFileExA");
+            pMoveFileEx = (fs_MoveFileEx_proc)(fs_uintptr)GetProcAddress(hKernel32, "MoveFileExA");
         #endif
     }
 
@@ -8014,7 +8014,7 @@ HRESULT fs_get_folder_path_win32(char* pPath, int nFolder)
     */
     hShell32 = LoadLibraryA("shell32.dll");
     if (hShell32 != NULL) {
-        pSHGetSpecialFolderPathA = (fs_SHGetSpecialFolderPathA_proc)GetProcAddress(hShell32, "SHGetSpecialFolderPathA");
+        pSHGetSpecialFolderPathA = (fs_SHGetSpecialFolderPathA_proc)(fs_uintptr)GetProcAddress(hShell32, "SHGetSpecialFolderPathA");
         if (pSHGetSpecialFolderPathA != NULL) {
             if (pSHGetSpecialFolderPathA(NULL, pPath, nFolder, FALSE)) {
                 hr = S_OK;
