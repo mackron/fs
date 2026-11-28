@@ -6781,6 +6781,7 @@ static fs_iterator* fs_first_posix(fs* pFS, const char* pDirectoryPath, size_t d
     fs_iterator_posix* pIteratorPosix;
     struct dirent* info;
     size_t fileNameLen;
+    size_t allocSize;
 
     /*
     Our input string isn't necessarily null terminated so we'll need to make a copy. This isn't
@@ -6839,13 +6840,11 @@ static fs_iterator* fs_first_posix(fs* pFS, const char* pDirectoryPath, size_t d
 
     fileNameLen = strlen(info->d_name);
 
-    /*
-    Now that we have the file name we need to append it to the full file path in the iterator. To do
-    this we need to reallocate the iterator to account for the length of the file name, including the
-    separating slash.
-    */
-    {
-        fs_iterator_posix* pNewIteratorPosix= (fs_iterator_posix*)fs_realloc(pIteratorPosix, FS_MAX(sizeof(*pIteratorPosix) + directoryPathLen + 1 + fileNameLen + 1, FS_POSIX_MIN_ITERATOR_ALLOCATION_SIZE), fs_get_allocation_callbacks(pFS));    /* +1 for null terminator. */
+    allocSize = sizeof(*pIteratorPosix) + directoryPathLen + 1 + fileNameLen + 1;
+    if (allocSize > FS_POSIX_MIN_ITERATOR_ALLOCATION_SIZE) {
+        fs_iterator_posix* pNewIteratorPosix;
+
+        pNewIteratorPosix = (fs_iterator_posix*)fs_realloc(pIteratorPosix, allocSize, fs_get_allocation_callbacks(pFS));
         if (pNewIteratorPosix == NULL) {
             closedir(pIteratorPosix->pDir);
             fs_free(pIteratorPosix, fs_get_allocation_callbacks(pFS));
@@ -6879,6 +6878,7 @@ static fs_iterator* fs_next_posix(fs_iterator* pIterator)
     fs_iterator_posix* pIteratorPosix = (fs_iterator_posix*)pIterator;
     struct dirent* info;
     size_t fileNameLen;
+    size_t allocSize;
 
     /* We need to get information about the next file. */
     info = readdir(pIteratorPosix->pDir);
@@ -6889,9 +6889,11 @@ static fs_iterator* fs_next_posix(fs_iterator* pIterator)
 
     fileNameLen = strlen(info->d_name);
 
-    /* We need to reallocate the iterator to account for the new file name. */
-    {
-        fs_iterator_posix* pNewIteratorPosix = (fs_iterator_posix*)fs_realloc(pIteratorPosix, FS_MAX(sizeof(*pIteratorPosix) + pIteratorPosix->directoryPathLen + 1 + fileNameLen + 1, FS_POSIX_MIN_ITERATOR_ALLOCATION_SIZE), fs_get_allocation_callbacks(pIterator->pFS));    /* +1 for null terminator. */
+    allocSize = sizeof(*pIteratorPosix) + pIteratorPosix->directoryPathLen + 1 + fileNameLen + 1;
+    if (allocSize > FS_POSIX_MIN_ITERATOR_ALLOCATION_SIZE) {
+        fs_iterator_posix* pNewIteratorPosix;
+
+        pNewIteratorPosix = (fs_iterator_posix*)fs_realloc(pIteratorPosix, allocSize, fs_get_allocation_callbacks(pIterator->pFS));
         if (pNewIteratorPosix == NULL) {
             fs_free_iterator_posix((fs_iterator*)pIteratorPosix);
             return NULL;
@@ -7874,13 +7876,18 @@ static fs_iterator* fs_iterator_win32_resolve(fs_iterator_win32* pIteratorWin32,
     }
     #endif
 
-    allocSize = FS_MAX(sizeof(fs_iterator_win32) + nameLenIncludingNullTerminator, FS_WIN32_MIN_ITERATOR_ALLOCATION_SIZE);    /* 1KB just to try to avoid excessive internal reallocations inside realloc(). */
-
-    pNewIteratorWin32 = (fs_iterator_win32*)fs_realloc(pIteratorWin32, allocSize, fs_get_allocation_callbacks(pFS));
-    if (pNewIteratorWin32 == NULL) {
-        fs_free_iterator_win32((fs_iterator*)pIteratorWin32);
-        return NULL;
+    allocSize = sizeof(*pIteratorWin32) + (size_t)nameLenIncludingNullTerminator;
+    if (pIteratorWin32 == NULL || allocSize > FS_WIN32_MIN_ITERATOR_ALLOCATION_SIZE) {
+        pNewIteratorWin32 = (fs_iterator_win32*)fs_realloc(pIteratorWin32, FS_MAX(allocSize, FS_WIN32_MIN_ITERATOR_ALLOCATION_SIZE), fs_get_allocation_callbacks(pFS));
+        if (pNewIteratorWin32 == NULL) {
+            fs_free_iterator_win32((fs_iterator*)pIteratorWin32);
+            return NULL;
+        }
+    } else {
+        pNewIteratorWin32 = pIteratorWin32;
     }
+
+    FS_ASSERT(pNewIteratorWin32 != NULL);
 
     pNewIteratorWin32->iterator.pFS = pFS;
     pNewIteratorWin32->hFind        = hFind;
