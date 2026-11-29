@@ -6789,13 +6789,11 @@ static struct dirent* fs_readdir_skip_dots_posix(DIR* pDir)
 }
 
 static void fs_free_iterator_posix(fs_iterator* pIterator);
+static fs_iterator* fs_next_posix(fs_iterator* pIterator);
 
 static fs_iterator* fs_first_posix(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
 {
     fs_iterator_posix* pIteratorPosix;
-    struct dirent* info;
-    size_t fileNameLen;
-    size_t allocSize;
 
     /*
     Our input string isn't necessarily null terminated so we'll need to make a copy. This isn't
@@ -6830,6 +6828,7 @@ static fs_iterator* fs_first_posix(fs* pFS, const char* pDirectoryPath, size_t d
     }
 
     /* Point pFullFilePath to the end of structure to where the path is located. */
+    pIteratorPosix->iterator.pFS = pFS;
     pIteratorPosix->pFullFilePath = (char*)pIteratorPosix + sizeof(*pIteratorPosix);
     pIteratorPosix->directoryPathLen = directoryPathLen;
     pIteratorPosix->mode = mode;
@@ -6844,47 +6843,9 @@ static fs_iterator* fs_first_posix(fs* pFS, const char* pDirectoryPath, size_t d
         return NULL;
     }
 
-    /* We now need to get information about the first file. */
-    info = fs_readdir_skip_dots_posix(pIteratorPosix->pDir);
-    if (info == NULL) {
-        closedir(pIteratorPosix->pDir);
-        fs_free(pIteratorPosix, fs_get_allocation_callbacks(pFS));
-        return NULL;
-    }
-
-    fileNameLen = strlen(info->d_name);
-
-    allocSize = sizeof(*pIteratorPosix) + directoryPathLen + 1 + fileNameLen + 1;
-    if (allocSize > FS_POSIX_MIN_ITERATOR_ALLOCATION_SIZE) {
-        fs_iterator_posix* pNewIteratorPosix;
-
-        pNewIteratorPosix = (fs_iterator_posix*)fs_realloc(pIteratorPosix, allocSize, fs_get_allocation_callbacks(pFS));
-        if (pNewIteratorPosix == NULL) {
-            closedir(pIteratorPosix->pDir);
-            fs_free(pIteratorPosix, fs_get_allocation_callbacks(pFS));
-            return NULL;
-        }
-
-        pIteratorPosix = pNewIteratorPosix;
-    }
-
-    /* Memory has been allocated. Copy over the separating slash and file name. */
-    pIteratorPosix->pFullFilePath = (char*)pIteratorPosix + sizeof(*pIteratorPosix);
     pIteratorPosix->pFullFilePath[directoryPathLen] = '/';
-    FS_COPY_MEMORY(pIteratorPosix->pFullFilePath + directoryPathLen + 1, info->d_name, fileNameLen + 1);
 
-    /* The pFileName member of the base iterator needs to be set to the file name. */
-    pIteratorPosix->iterator.pName   = pIteratorPosix->pFullFilePath + directoryPathLen + 1;
-    pIteratorPosix->iterator.nameLen = fileNameLen;
-
-    /* We can now get the file information. */
-    if (fs_iterator_update_info_posix(pIteratorPosix, info) != 0) {
-        closedir(pIteratorPosix->pDir);
-        fs_free(pIteratorPosix, fs_get_allocation_callbacks(pFS));
-        return NULL;
-    }
-
-    return (fs_iterator*)pIteratorPosix;
+    return fs_next_posix((fs_iterator*)pIteratorPosix);
 }
 
 static fs_iterator* fs_next_posix(fs_iterator* pIterator)
@@ -6894,43 +6855,41 @@ static fs_iterator* fs_next_posix(fs_iterator* pIterator)
     size_t fileNameLen;
     size_t allocSize;
 
-    /* We need to get information about the next file. */
-    info = fs_readdir_skip_dots_posix(pIteratorPosix->pDir);
-    if (info == NULL) {
-        fs_free_iterator_posix((fs_iterator*)pIteratorPosix);
-        return NULL;    /* The end of the directory. */
-    }
-
-    fileNameLen = strlen(info->d_name);
-
-    allocSize = sizeof(*pIteratorPosix) + pIteratorPosix->directoryPathLen + 1 + fileNameLen + 1;
-    if (allocSize > FS_POSIX_MIN_ITERATOR_ALLOCATION_SIZE) {
-        fs_iterator_posix* pNewIteratorPosix;
-
-        pNewIteratorPosix = (fs_iterator_posix*)fs_realloc(pIteratorPosix, allocSize, fs_get_allocation_callbacks(pIterator->pFS));
-        if (pNewIteratorPosix == NULL) {
-            fs_free_iterator_posix((fs_iterator*)pIteratorPosix);
-            return NULL;
+    do {
+        info = fs_readdir_skip_dots_posix(pIteratorPosix->pDir);
+        if (info == NULL) {
+            break;
         }
 
-        pIteratorPosix = pNewIteratorPosix;
-    }
+        fileNameLen = strlen(info->d_name);
 
-    /* Memory has been allocated. Copy over the file name. */
-    pIteratorPosix->pFullFilePath = (char*)pIteratorPosix + sizeof(*pIteratorPosix);
-    FS_COPY_MEMORY(pIteratorPosix->pFullFilePath + pIteratorPosix->directoryPathLen + 1, info->d_name, fileNameLen + 1);
+        allocSize = sizeof(*pIteratorPosix) + pIteratorPosix->directoryPathLen + 1 + fileNameLen + 1;
+        if (allocSize > FS_POSIX_MIN_ITERATOR_ALLOCATION_SIZE) {
+            fs_iterator_posix* pNewIteratorPosix;
 
-    /* The pFileName member of the base iterator needs to be set to the file name. */
-    pIteratorPosix->iterator.pName   = pIteratorPosix->pFullFilePath + pIteratorPosix->directoryPathLen + 1;
-    pIteratorPosix->iterator.nameLen = fileNameLen;
+            pNewIteratorPosix = (fs_iterator_posix*)fs_realloc(pIteratorPosix, allocSize, fs_get_allocation_callbacks(pIteratorPosix->iterator.pFS));
+            if (pNewIteratorPosix == NULL) {
+                break;
+            }
 
-    /* We can now get the file information. */
-    if (fs_iterator_update_info_posix(pIteratorPosix, info) != 0) {
-        fs_free_iterator_posix((fs_iterator*)pIteratorPosix);
-        return NULL;
-    }
+            pIteratorPosix = pNewIteratorPosix;
+        }
 
-    return (fs_iterator*)pIteratorPosix;
+        /* Memory has been allocated. Copy over the file name. */
+        pIteratorPosix->pFullFilePath = (char*)pIteratorPosix + sizeof(*pIteratorPosix);
+        FS_COPY_MEMORY(pIteratorPosix->pFullFilePath + pIteratorPosix->directoryPathLen + 1, info->d_name, fileNameLen + 1);
+
+        /* The pFileName member of the base iterator needs to be set to the file name. */
+        pIteratorPosix->iterator.pName   = pIteratorPosix->pFullFilePath + pIteratorPosix->directoryPathLen + 1;
+        pIteratorPosix->iterator.nameLen = fileNameLen;
+
+        if (fs_iterator_update_info_posix(pIteratorPosix, info) == 0) {
+            return (fs_iterator*)pIteratorPosix;
+        }
+    } while (errno == ENOENT);
+
+    fs_free_iterator_posix((fs_iterator*)pIteratorPosix);
+    return NULL;
 }
 
 static void fs_free_iterator_posix(fs_iterator* pIterator)
