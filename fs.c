@@ -4124,7 +4124,6 @@ typedef struct fs_iterator_internal
     size_t itemIndex;   /* The index of the current item we're iterating. */
     size_t itemCount;
     size_t itemDataSize;
-    size_t dataSize;
     size_t allocSize;
     fs_iterator_item** ppItems;
 } fs_iterator_internal;
@@ -4153,76 +4152,81 @@ static fs_bool32 fs_is_dot_or_dotdot(const char* pName)
     return pName[0] == '.' && (pName[1] == '\0' || (pName[1] == '.' && pName[2] == '\0'));
 }
 
-static fs_iterator_internal* fs_iterator_internal_append(fs_iterator_internal* pIterator, fs_iterator* pOther, fs* pFS, int mode)
+static fs_result fs_iterator_internal_append(fs_iterator_internal** ppIterator, fs_iterator* pOther, fs* pFS, int mode)
 {
-    size_t newItemSize;
-    size_t dataSize;
-    size_t pointerSize;
+    fs_iterator_internal* pIterator;
+    size_t newItemCount;
+    size_t newItemDataSize;
+    size_t scratchSize;
+    size_t requiredSize;
     fs_iterator_item* pNewItem;
 
+    FS_ASSERT(ppIterator != NULL);
     FS_ASSERT(pOther != NULL);
 
     /* Skip over any "." and ".." entries. */
     if (fs_is_dot_or_dotdot(pOther->pName)) {
-        return pIterator;
+        return FS_SUCCESS;
     }
 
     /* If we're in transparent mode, we don't want to add any archives. Instead we want to open them and iterate them recursively. */
     (void)mode;
 
-    dataSize = sizeof(*pIterator);
-    pointerSize = sizeof(fs_iterator_item*);
+    pIterator = *ppIterator;
+
+    newItemCount    = 1;
+    newItemDataSize = fs_iterator_item_sizeof(pOther->nameLen);
+
     if (pIterator != NULL) {
-        dataSize = pIterator->dataSize;
-        if ((pIterator->itemCount % 2) != 0) {
-            pointerSize += sizeof(fs_iterator_item*);
-        }
+        newItemCount    += pIterator->itemCount;
+        newItemDataSize += pIterator->itemDataSize;
     }
 
-    newItemSize = fs_iterator_item_sizeof(pOther->nameLen);
-    if (pointerSize > FS_SIZE_MAX - dataSize || newItemSize > FS_SIZE_MAX - dataSize - pointerSize) {
-        return pIterator;
-    }
+    scratchSize  = (newItemCount / 2) * sizeof(fs_iterator_item*);
+    requiredSize = sizeof(*pIterator) + newItemDataSize + newItemCount * sizeof(fs_iterator_item*) + scratchSize;
 
-    dataSize += newItemSize + pointerSize;
-    if (pIterator == NULL || dataSize > pIterator->allocSize) {
+    if (pIterator == NULL || requiredSize > pIterator->allocSize) {
         fs_iterator_internal* pNewIterator;
         size_t newAllocSize;
+        fs_bool32 isNewIterator;
 
-        if (pIterator == NULL) {
+        isNewIterator = (pIterator == NULL);
+        if (isNewIterator) {
             newAllocSize = 4096;
         } else {
             newAllocSize = pIterator->allocSize * 2;
         }
 
-        if (newAllocSize < dataSize) {
-            newAllocSize = dataSize;
+        if (newAllocSize < requiredSize) {
+            newAllocSize = requiredSize;
         }
 
         pNewIterator = (fs_iterator_internal*)fs_realloc(pIterator, newAllocSize, fs_get_allocation_callbacks(pFS));
         if (pNewIterator == NULL) {
-            return pIterator;
+            return FS_OUT_OF_MEMORY;
         }
 
-        if (pIterator == NULL) {
+        if (isNewIterator) {
             FS_ZERO_MEMORY(pNewIterator, sizeof(fs_iterator_internal));
         }
 
         pIterator = pNewIterator;
         pIterator->allocSize = newAllocSize;
+        
+        *ppIterator = pIterator;
     }
 
     /* We can now copy the information over to the information. */
     pNewItem = (fs_iterator_item*)FS_OFFSET_PTR(pIterator, sizeof(fs_iterator_internal) + pIterator->itemDataSize);
+    
     FS_COPY_MEMORY(fs_iterator_item_name(pNewItem), pOther->pName, pOther->nameLen + 1);   /* +1 for the null terminator. */
     pNewItem->nameLen = pOther->nameLen;
     pNewItem->info    = pOther->info;
 
-    pIterator->itemDataSize += newItemSize;
-    pIterator->dataSize      = dataSize;
-    pIterator->itemCount    += 1;
+    pIterator->itemDataSize = newItemDataSize;
+    pIterator->itemCount    = newItemCount;
 
-    return pIterator;
+    return FS_SUCCESS;
 }
 
 
@@ -4291,7 +4295,32 @@ static size_t fs_iterator_items_sort_and_deduplicate(fs_iterator_item** ppItems,
     return iOut + (leftCount - iLeft) + (rightCount - iRight);
 }
 
-static fs_iterator_internal* fs_iterator_internal_gather(fs_iterator_internal* pIterator, const fs_backend* pBackend, fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
+static fs_result fs_iterator_internal_first(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode, fs_iterator** ppIterator);
+
+static fs_result fs_iterator_internal_gather_from_archive(fs_iterator_internal** ppIterator, fs* pFS, fs* pArchive, const char* pDirectoryPath, size_t directoryPathLen, int mode)
+{
+    fs_result result;
+    fs_iterator* pArchiveIterator;
+
+    result = fs_iterator_internal_first(pArchive, pDirectoryPath, directoryPathLen, mode, &pArchiveIterator);
+    if (result != FS_SUCCESS) {
+        return result;
+    }
+
+    while (pArchiveIterator != NULL) {
+        result = fs_iterator_internal_append(ppIterator, pArchiveIterator, pFS, mode);
+        if (result != FS_SUCCESS) {
+            fs_free_iterator(pArchiveIterator);
+            return result;
+        }
+
+        pArchiveIterator = fs_next(pArchiveIterator);
+    }
+
+    return FS_SUCCESS;
+}
+
+static fs_result fs_iterator_internal_gather(fs_iterator_internal** ppIterator, const fs_backend* pBackend, fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
 {
     fs_result result;
     fs_iterator* pInnerIterator;
@@ -4300,7 +4329,11 @@ static fs_iterator_internal* fs_iterator_internal_gather(fs_iterator_internal* p
 
     /* Regular files take priority. */
     for (pInnerIterator = fs_backend_first(pBackend, pFS, pDirectoryPath, directoryPathLen, mode); pInnerIterator != NULL; pInnerIterator = fs_backend_next(pBackend, pInnerIterator)) {
-        pIterator = fs_iterator_internal_append(pIterator, pInnerIterator, pFS, mode);
+        result = fs_iterator_internal_append(ppIterator, pInnerIterator, pFS, mode);
+        if (result != FS_SUCCESS) {
+            fs_backend_free_iterator(pBackend, pInnerIterator);
+            return result;
+        }
     }
 
     /* Now we need to gather from archives, but only if we're not in opaque mode. */
@@ -4318,7 +4351,7 @@ static fs_iterator_internal* fs_iterator_internal_gather(fs_iterator_internal* p
 
         /* If no archive types have been configured we can abort early. */
         if (pFS->archiveTypesAllocSize == 0) {
-            return pIterator;
+            return FS_SUCCESS;
         }
 
         /*
@@ -4328,7 +4361,7 @@ static fs_iterator_internal* fs_iterator_internal_gather(fs_iterator_internal* p
         in the search path.
         */
         if (fs_path_first(pDirectoryPath, directoryPathLen, &iDirPathSeg) != FS_SUCCESS) {
-            return pIterator;
+            return FS_SUCCESS;
         }
 
         do
@@ -4336,6 +4369,7 @@ static fs_iterator_internal* fs_iterator_internal_gather(fs_iterator_internal* p
             fs_result backendIteratorResult;
             fs_registered_backend_iterator iBackend;
             fs_bool32 isArchive = FS_FALSE;
+            const char* pDirPathRemaining;
             size_t dirPathRemainingLen;
 
             /* Skip over "." and ".." segments. */
@@ -4356,11 +4390,16 @@ static fs_iterator_internal* fs_iterator_internal_gather(fs_iterator_internal* p
                 }
             }
 
+            if (dirPathRemainingLen == 0) {
+                pDirPathRemaining = "";
+            } else {
+                pDirPathRemaining = iDirPathSeg.pFullPath + iDirPathSeg.segmentOffset + iDirPathSeg.segmentLength + 1;
+            }
+
             /* If an archive has been explicitly listed in the path, we must try iterating from that. */
             for (backendIteratorResult = fs_first_registered_backend(pFS, &iBackend); backendIteratorResult == FS_SUCCESS; backendIteratorResult = fs_next_registered_backend(&iBackend)) {
                 if (fs_path_extension_equal(iDirPathSeg.pFullPath + iDirPathSeg.segmentOffset, iDirPathSeg.segmentLength, iBackend.pExtension, iBackend.extensionLen)) {
                     fs* pArchive;
-                    fs_iterator* pArchiveIterator;
 
                     isArchive = FS_TRUE;
 
@@ -4372,31 +4411,22 @@ static fs_iterator_internal* fs_iterator_internal_gather(fs_iterator_internal* p
                         */
                         if (result != FS_DOES_NOT_EXIST) {
                             fs_close_archive(pArchive);
-                            return pIterator;
+                            return FS_SUCCESS;
                         } else {
                             continue;
                         }
                     }
 
-                    if (dirPathRemainingLen == 0) {
-                        pArchiveIterator = fs_first_ex(pArchive, "", 0, mode);
-                    } else {
-                        pArchiveIterator = fs_first_ex(pArchive, iDirPathSeg.pFullPath + iDirPathSeg.segmentOffset + iDirPathSeg.segmentLength + 1, dirPathRemainingLen, mode);
-                    }
-
-                    while (pArchiveIterator != NULL) {
-                        pIterator = fs_iterator_internal_append(pIterator, pArchiveIterator, pFS, mode);
-                        pArchiveIterator = fs_next(pArchiveIterator);
-                    }
-
+                    result = fs_iterator_internal_gather_from_archive(ppIterator, pFS, pArchive, pDirPathRemaining, dirPathRemainingLen, mode);
                     fs_close_archive(pArchive);
-                    break;
+
+                    return result;
                 }
             }
 
             /* If the path has an extension of an archive, but we still manage to get here, it means the archive doesn't exist. */
             if (isArchive) {
-                return pIterator;
+                return FS_SUCCESS;
             }
 
             /*
@@ -4423,13 +4453,12 @@ static fs_iterator_internal* fs_iterator_internal_gather(fs_iterator_internal* p
                         if (fs_path_extension_equal(pInnerIterator->pName, pInnerIterator->nameLen, iBackend.pExtension, iBackend.extensionLen)) {
                             /* Looks like an archive. We can load this one up and try iterating from it. */
                             fs* pArchive;
-                            fs_iterator* pArchiveIterator;
                             fs_string archivePath;
 
                             result = fs_string_alloc(iDirPathSeg.segmentOffset + iDirPathSeg.segmentLength + 1 + pInnerIterator->nameLen, fs_get_allocation_callbacks(pFS), &archivePath);
                             if (result != FS_SUCCESS) {
                                 fs_backend_free_iterator(pBackend, pInnerIterator);
-                                return pIterator;
+                                return FS_SUCCESS;
                             }
 
                             fs_string_append_preallocated(&archivePath, iDirPathSeg.pFullPath, iDirPathSeg.segmentOffset + iDirPathSeg.segmentLength);
@@ -4444,18 +4473,14 @@ static fs_iterator_internal* fs_iterator_internal_gather(fs_iterator_internal* p
                                 continue;   /* Failed to open this archive. Keep looking. */
                             }
 
-                            if (dirPathRemainingLen == 0) {
-                                pArchiveIterator = fs_first_ex(pArchive, "", 0, mode);
-                            } else {
-                                pArchiveIterator = fs_first_ex(pArchive, iDirPathSeg.pFullPath + iDirPathSeg.segmentOffset + iDirPathSeg.segmentLength + 1, dirPathRemainingLen, mode);
-                            }
-
-                            while (pArchiveIterator != NULL) {
-                                pIterator = fs_iterator_internal_append(pIterator, pArchiveIterator, pFS, mode);
-                                pArchiveIterator = fs_next(pArchiveIterator);
-                            }
-
+                            result = fs_iterator_internal_gather_from_archive(ppIterator, pFS, pArchive, pDirPathRemaining, dirPathRemainingLen, mode);
                             fs_close_archive(pArchive);
+
+                            if (result != FS_SUCCESS) {
+                                fs_backend_free_iterator(pBackend, pInnerIterator);
+                                return result;
+                            }
+
                             break;
                         }
                     }
@@ -4464,30 +4489,31 @@ static fs_iterator_internal* fs_iterator_internal_gather(fs_iterator_internal* p
         } while (fs_path_next(&iDirPathSeg) == FS_SUCCESS);
     }
 
-    return pIterator;
+    return FS_SUCCESS;
 }
 
-FS_API fs_iterator* fs_first_ex(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
+static fs_result fs_iterator_internal_first(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode, fs_iterator** ppIterator)
 {
     fs_iterator_internal* pIterator = NULL;  /* This is the iterator we'll eventually be returning. */
     const fs_backend* pBackend;
-    fs_iterator* pBackendIterator;
     fs_result result;
     size_t cursor;
     size_t iItem;
-    
+
+    *ppIterator = NULL;
+
     if (pDirectoryPath == NULL) {
         pDirectoryPath = "";
     }
 
     result = fs_validate_path(pDirectoryPath, directoryPathLen, mode);
     if (result != FS_SUCCESS) {
-        return NULL;    /* Invalid path. */
+        return result;    /* Invalid path. */
     }
 
     pBackend = fs_get_backend_or_default(pFS);
     if (pBackend == NULL) {
-        return NULL;
+        return FS_NO_BACKEND;
     }
 
     if (directoryPathLen == FS_NULL_TERMINATED) {
@@ -4519,14 +4545,18 @@ FS_API fs_iterator* fs_first_ex(fs* pFS, const char* pDirectoryPath, size_t dire
 
             pBestMountPoint = fs_find_best_write_mount_point(pFS, pDirectoryPath, mode, &fileRealPath);
             if (pBestMountPoint != NULL) {
-                pIterator = fs_iterator_internal_gather(pIterator, pBackend, pFS, fs_string_cstr(&fileRealPath), fs_string_len(&fileRealPath), mode);
+                result = fs_iterator_internal_gather(&pIterator, pBackend, pFS, fs_string_cstr(&fileRealPath), fs_string_len(&fileRealPath), mode);
                 fs_string_free(&fileRealPath, fs_get_allocation_callbacks(pFS));
             }
         } else {
             /* No "fs" object was supplied, or we're ignoring mounts. Need to gather directly from the file system. */
             if ((mode & FS_ONLY_MOUNTS) == 0) {
-                pIterator = fs_iterator_internal_gather(pIterator, pBackend, pFS, pDirectoryPath, directoryPathLen, mode);
+                result = fs_iterator_internal_gather(&pIterator, pBackend, pFS, pDirectoryPath, directoryPathLen, mode);
             }
+        }
+
+        if (result != FS_SUCCESS) {
+            goto on_error;
         }
     } else {
         /* Read mode. */
@@ -4544,12 +4574,7 @@ FS_API fs_iterator* fs_first_ex(fs* pFS, const char* pDirectoryPath, size_t dire
                         continue;
                     }
 
-                    pBackendIterator = fs_first_ex(iMountPoint.pArchive, fs_string_cstr(&dirSubPath), fs_string_len(&dirSubPath), mode);
-                    while (pBackendIterator != NULL) {
-                        pIterator = fs_iterator_internal_append(pIterator, pBackendIterator, pFS, mode);
-                        pBackendIterator = fs_next(pBackendIterator);
-                    }
-
+                    result = fs_iterator_internal_gather_from_archive(&pIterator, pFS, iMountPoint.pArchive, fs_string_cstr(&dirSubPath), fs_string_len(&dirSubPath), mode);
                     fs_string_free(&dirSubPath, fs_get_allocation_callbacks(pFS));
                 } else {
                     fs_string dirRealPath;
@@ -4559,21 +4584,28 @@ FS_API fs_iterator* fs_first_ex(fs* pFS, const char* pDirectoryPath, size_t dire
                         continue;
                     }
 
-                    pIterator = fs_iterator_internal_gather(pIterator, pBackend, pFS, fs_string_cstr(&dirRealPath), fs_string_len(&dirRealPath), mode);
+                    result = fs_iterator_internal_gather(&pIterator, pBackend, pFS, fs_string_cstr(&dirRealPath), fs_string_len(&dirRealPath), mode);
                     fs_string_free(&dirRealPath, fs_get_allocation_callbacks(pFS));
+                }
+
+                if (result != FS_SUCCESS) {
+                    goto on_error;
                 }
             }
         }
 
         /* Check for files directly in the file system. */
         if ((mode & FS_ONLY_MOUNTS) == 0) {
-            pIterator = fs_iterator_internal_gather(pIterator, pBackend, pFS, pDirectoryPath, directoryPathLen, mode);
+            result = fs_iterator_internal_gather(&pIterator, pBackend, pFS, pDirectoryPath, directoryPathLen, mode);
+            if (result != FS_SUCCESS) {
+                goto on_error;
+            }
         }
     }
 
     /* If after the gathering step we don't have an iterator we can just return null. It just means nothing was found. */
     if (pIterator == NULL) {
-        return NULL;
+        return FS_SUCCESS;
     }
 
     /* Set up pointers. The list of pointers is located at the end of the array. */
@@ -4593,7 +4625,23 @@ FS_API fs_iterator* fs_first_ex(fs* pFS, const char* pDirectoryPath, size_t dire
     pIterator->itemIndex = 0;
     fs_iterator_internal_resolve_public_members(pIterator);
 
-    return (fs_iterator*)pIterator;
+    *ppIterator = (fs_iterator*)pIterator;
+    return FS_SUCCESS;
+
+on_error:
+    fs_free(pIterator, fs_get_allocation_callbacks(pFS));
+    return result;
+}
+
+FS_API fs_iterator* fs_first_ex(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
+{
+    fs_iterator* pIterator;
+
+    if (fs_iterator_internal_first(pFS, pDirectoryPath, directoryPathLen, mode, &pIterator) != FS_SUCCESS) {
+        return NULL;
+    }
+
+    return pIterator;
 }
 
 FS_API fs_iterator* fs_first(fs* pFS, const char* pDirectoryPath, int mode)
