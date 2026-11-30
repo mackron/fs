@@ -4218,7 +4218,7 @@ static fs_result fs_iterator_internal_append(fs_iterator_internal** ppIterator, 
 
     /* We can now copy the information over to the information. */
     pNewItem = (fs_iterator_item*)FS_OFFSET_PTR(pIterator, sizeof(fs_iterator_internal) + pIterator->itemDataSize);
-    
+
     FS_COPY_MEMORY(fs_iterator_item_name(pNewItem), pOther->pName, pOther->nameLen + 1);   /* +1 for the null terminator. */
     pNewItem->nameLen = pOther->nameLen;
     pNewItem->info    = pOther->info;
@@ -4320,12 +4320,54 @@ static fs_result fs_iterator_internal_gather_from_archive(fs_iterator_internal**
     return FS_SUCCESS;
 }
 
+static fs_result fs_iterator_internal_gather_from_entry(fs_iterator_internal** ppIterator, fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, const char* pName, size_t nameLen, const char* pDirPathRemaining, size_t dirPathRemainingLen, int mode)
+{
+    fs_result result;
+    fs_registered_backend_iterator iBackend;
+
+    for (result = fs_first_registered_backend(pFS, &iBackend); result == FS_SUCCESS; result = fs_next_registered_backend(&iBackend)) {
+        fs* pArchive;
+        fs_string archivePath;
+
+        if (!fs_path_extension_equal(pName, nameLen, iBackend.pExtension, iBackend.extensionLen)) {
+            continue;
+        }
+
+        result = fs_string_alloc(directoryPathLen + 1 + nameLen, fs_get_allocation_callbacks(pFS), &archivePath);
+        if (result != FS_SUCCESS) {
+            return FS_AT_END;
+        }
+
+        fs_string_append_preallocated(&archivePath, pDirectoryPath, directoryPathLen);
+        fs_string_append_preallocated(&archivePath, "/", FS_NULL_TERMINATED);
+        fs_string_append_preallocated(&archivePath, pName, nameLen);
+
+        result = fs_open_archive_ex(pFS, iBackend.pBackend, iBackend.pBackendConfig, fs_string_cstr(&archivePath), FS_NULL_TERMINATED, FS_READ | (mode & ~FS_WRITE), &pArchive);
+        fs_string_free(&archivePath, fs_get_allocation_callbacks(pFS));
+        if (result != FS_SUCCESS) {
+            continue;
+        }
+
+        result = fs_iterator_internal_gather_from_archive(ppIterator, pFS, pArchive, pDirPathRemaining, dirPathRemainingLen, mode);
+        fs_close_archive(pArchive);
+
+        return result;
+    }
+
+    return FS_SUCCESS;
+}
+
 static fs_result fs_iterator_internal_gather(fs_iterator_internal** ppIterator, const fs_backend* pBackend, fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
 {
     fs_result result;
     fs_iterator* pInnerIterator;
+    size_t itemOffset = 0;
 
     FS_ASSERT(pBackend != NULL);
+
+    if (*ppIterator != NULL) {
+        itemOffset = (*ppIterator)->itemDataSize;
+    }
 
     /* Regular files take priority. */
     for (pInnerIterator = fs_backend_first(pBackend, pFS, pDirectoryPath, directoryPathLen, mode); pInnerIterator != NULL; pInnerIterator = fs_backend_next(pBackend, pInnerIterator)) {
@@ -4339,6 +4381,8 @@ static fs_result fs_iterator_internal_gather(fs_iterator_internal** ppIterator, 
     /* Now we need to gather from archives, but only if we're not in opaque mode. */
     if (pFS != NULL && !FS_IS_OPAQUE(mode)) {
         fs_path_iterator iDirPathSeg;
+        size_t itemDataEnd = 0;
+        size_t directoryPathLenWithoutTrailingSlash;
 
         /*
         When we get here, we are iterating over the actual files in archives that are located in the
@@ -4354,6 +4398,10 @@ static fs_result fs_iterator_internal_gather(fs_iterator_internal** ppIterator, 
             return FS_SUCCESS;
         }
 
+        if (*ppIterator != NULL) {
+            itemDataEnd = (*ppIterator)->itemDataSize;
+        }
+
         /*
         Just like when opening a file we need to inspect each segment of the path. For each segment
         we need to check for archives. This is where transparent mode becomes very slow because it
@@ -4362,6 +4410,11 @@ static fs_result fs_iterator_internal_gather(fs_iterator_internal** ppIterator, 
         */
         if (fs_path_first(pDirectoryPath, directoryPathLen, &iDirPathSeg) != FS_SUCCESS) {
             return FS_SUCCESS;
+        }
+
+        directoryPathLenWithoutTrailingSlash = directoryPathLen;
+        if (directoryPathLen > 1 && directoryPathLen != FS_NULL_TERMINATED && pDirectoryPath[directoryPathLen - 1] == '/') {
+            directoryPathLenWithoutTrailingSlash -= 1;
         }
 
         do
@@ -4441,49 +4494,44 @@ static fs_result fs_iterator_internal_gather(fs_iterator_internal** ppIterator, 
                 */
                 continue;
             } else {
+                size_t prefixLen;
+
+                result = FS_SUCCESS;
+
                 /*
-                Getting here means we're in transparent mode. We'll need to search for archives and check them one
-                by one. This is the slow path.
-
-                To do this we opaquely iterate over each file in the currently iterated file path. If any of these
-                files are recognized as archives, we'll load up that archive and then try iterating from there.
+                We have already iterated regular files, since they are what take priority. We need
+                not iterate these again when searching for archives since we've already got that
+                list on hand.
                 */
-                for (pInnerIterator = fs_backend_first(pBackend, pFS, iDirPathSeg.pFullPath, iDirPathSeg.segmentOffset + iDirPathSeg.segmentLength, mode | FS_ONLY_BASIC_INFO); pInnerIterator != NULL; pInnerIterator = fs_backend_next(pBackend, pInnerIterator)) {
-                    for (backendIteratorResult = fs_first_registered_backend(pFS, &iBackend); backendIteratorResult == FS_SUCCESS; backendIteratorResult = fs_next_registered_backend(&iBackend)) {
-                        if (fs_path_extension_equal(pInnerIterator->pName, pInnerIterator->nameLen, iBackend.pExtension, iBackend.extensionLen)) {
-                            /* Looks like an archive. We can load this one up and try iterating from it. */
-                            fs* pArchive;
-                            fs_string archivePath;
+                prefixLen = iDirPathSeg.segmentOffset + iDirPathSeg.segmentLength;
+                if (prefixLen == directoryPathLenWithoutTrailingSlash) {
+                    while (itemOffset < itemDataEnd) {
+                        fs_iterator_item* pItem;
 
-                            result = fs_string_alloc(iDirPathSeg.segmentOffset + iDirPathSeg.segmentLength + 1 + pInnerIterator->nameLen, fs_get_allocation_callbacks(pFS), &archivePath);
-                            if (result != FS_SUCCESS) {
-                                fs_backend_free_iterator(pBackend, pInnerIterator);
-                                return FS_SUCCESS;
-                            }
+                        pItem = (fs_iterator_item*)FS_OFFSET_PTR(*ppIterator, sizeof(**ppIterator) + itemOffset);
+                        itemOffset += fs_iterator_item_sizeof(pItem->nameLen);
 
-                            fs_string_append_preallocated(&archivePath, iDirPathSeg.pFullPath, iDirPathSeg.segmentOffset + iDirPathSeg.segmentLength);
-                            fs_string_append_preallocated(&archivePath, "/", FS_NULL_TERMINATED);
-                            fs_string_append_preallocated(&archivePath, pInnerIterator->pName, pInnerIterator->nameLen);
-
-                            /* At this point we've constructed the archive name and we can now open it. */
-                            result = fs_open_archive_ex(pFS, iBackend.pBackend, iBackend.pBackendConfig, fs_string_cstr(&archivePath), FS_NULL_TERMINATED, FS_READ | (mode & ~FS_WRITE), &pArchive);
-                            fs_string_free(&archivePath, fs_get_allocation_callbacks(pFS));
-
-                            if (result != FS_SUCCESS) { /* <-- This is checking the result of fs_open_archive_ex(). */
-                                continue;   /* Failed to open this archive. Keep looking. */
-                            }
-
-                            result = fs_iterator_internal_gather_from_archive(ppIterator, pFS, pArchive, pDirPathRemaining, dirPathRemainingLen, mode);
-                            fs_close_archive(pArchive);
-
-                            if (result != FS_SUCCESS) {
-                                fs_backend_free_iterator(pBackend, pInnerIterator);
-                                return result;
-                            }
-
+                        result = fs_iterator_internal_gather_from_entry(ppIterator, pFS, pDirectoryPath, prefixLen, fs_iterator_item_name(pItem), pItem->nameLen, pDirPathRemaining, dirPathRemainingLen, mode);
+                        if (result != FS_SUCCESS) {
                             break;
                         }
                     }
+                } else {
+                    for (pInnerIterator = fs_backend_first(pBackend, pFS, pDirectoryPath, prefixLen, mode | FS_ONLY_BASIC_INFO); pInnerIterator != NULL; pInnerIterator = fs_backend_next(pBackend, pInnerIterator)) {
+                        result = fs_iterator_internal_gather_from_entry(ppIterator, pFS, pDirectoryPath, prefixLen, pInnerIterator->pName, pInnerIterator->nameLen, pDirPathRemaining, dirPathRemainingLen, mode);
+                        if (result != FS_SUCCESS) {
+                            fs_backend_free_iterator(pBackend, pInnerIterator);
+                            break;
+                        }
+                    }
+                }
+
+                if (result == FS_AT_END) {
+                    return FS_SUCCESS;
+                }
+
+                if (result != FS_SUCCESS) {
+                    return result;
                 }
             }
         } while (fs_path_next(&iDirPathSeg) == FS_SUCCESS);
