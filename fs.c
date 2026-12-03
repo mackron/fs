@@ -7262,31 +7262,28 @@ FS_API fs_uint64 fs_FILETIME_to_unix(const FILETIME* pFT)
     return (fs_uint64)(li.QuadPart / 10000000UL - ((fs_uint64)116444736UL * 100UL));   /* Convert from Windows epoch to Unix epoch. */
 }
 
-static fs_file_info fs_file_info_from_WIN32_FIND_DATA(const WIN32_FIND_DATA* pFD)
+static fs_file_info fs_file_info_win32_from_attributes(fs_uint64 size, const FILETIME* pLastWriteTime, const FILETIME* pLastAccessTime, DWORD attributes, DWORD reparseTag)
 {
     fs_file_info info;
 
     FS_ZERO_OBJECT(&info);
-    info.size             = ((fs_uint64)pFD->nFileSizeHigh << 32) | (fs_uint64)pFD->nFileSizeLow;
-    info.lastModifiedTime = fs_FILETIME_to_unix(&pFD->ftLastWriteTime);
-    info.lastAccessTime   = fs_FILETIME_to_unix(&pFD->ftLastAccessTime);
-    info.directory        = (pFD->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    info.symlink          = ((pFD->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) && (pFD->dwReserved0 == 0xA000000C); /* <-- The use of dwReserved0 is documented for WIN32_FIND_DATA. */
+    info.size             = size;
+    info.lastModifiedTime = fs_FILETIME_to_unix(pLastWriteTime);
+    info.lastAccessTime   = fs_FILETIME_to_unix(pLastAccessTime);
+    info.directory        = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    info.symlink          = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && reparseTag == 0xA000000C;
 
     return info;
 }
 
+static fs_file_info fs_file_info_from_WIN32_FIND_DATA(const WIN32_FIND_DATA* pFD)
+{
+    return fs_file_info_win32_from_attributes(((fs_uint64)pFD->nFileSizeHigh << 32) | pFD->nFileSizeLow, &pFD->ftLastWriteTime, &pFD->ftLastAccessTime, pFD->dwFileAttributes, pFD->dwReserved0);
+}
+
 static fs_file_info fs_file_info_from_HANDLE_FILE_INFORMATION(const BY_HANDLE_FILE_INFORMATION* pFileInfo)
 {
-    fs_file_info info;
-
-    FS_ZERO_OBJECT(&info);
-    info.size             = ((fs_uint64)pFileInfo->nFileSizeHigh << 32) | (fs_uint64)pFileInfo->nFileSizeLow;
-    info.lastModifiedTime = fs_FILETIME_to_unix(&pFileInfo->ftLastWriteTime);
-    info.lastAccessTime   = fs_FILETIME_to_unix(&pFileInfo->ftLastAccessTime);
-    info.directory        = (pFileInfo->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-
-    return info;
+    return fs_file_info_win32_from_attributes(((fs_uint64)pFileInfo->nFileSizeHigh << 32) | pFileInfo->nFileSizeLow, &pFileInfo->ftLastWriteTime, &pFileInfo->ftLastAccessTime, pFileInfo->dwFileAttributes, 0);
 }
 
 
@@ -7909,15 +7906,52 @@ static fs_result fs_file_duplicate_win32(fs_file* pFile, fs_file* pDuplicate)
 
 
 #define FS_WIN32_MIN_ITERATOR_ALLOCATION_SIZE 1024
+#define FS_WIN32_DIRECTORY_QUERY_SIZE (16 * 1024)
+#define FS_FileFullDirectoryInformation 2
+
+typedef struct
+{
+    union
+    {
+        LONG Status;
+        void* Pointer;
+    } Result;
+    size_t Information;
+} fs_IO_STATUS_BLOCK;
+
+typedef struct
+{
+    ULONG NextEntryOffset;
+    ULONG FileIndex;
+    FILETIME CreationTime;
+    FILETIME LastAccessTime;
+    FILETIME LastWriteTime;
+    FILETIME ChangeTime;
+    ULARGE_INTEGER EndOfFile;
+    LARGE_INTEGER AllocationSize;
+    ULONG FileAttributes;
+    ULONG FileNameLength;
+    ULONG EaSize;
+    WCHAR FileName[1];
+} fs_FILE_FULL_DIR_INFORMATION;
+
+typedef LONG (WINAPI * fs_NtQueryDirectoryFile_proc)(HANDLE FileHandle, HANDLE Event, void* ApcRoutine, void* ApcContext, fs_IO_STATUS_BLOCK* IoStatusBlock, void* FileInformation, ULONG Length, int FileInformationClass, BOOLEAN ReturnSingleEntry, void* FileName, BOOLEAN RestartScan);
 
 typedef struct fs_iterator_win32
 {
     fs_iterator iterator;
     HANDLE hFind;
-    WIN32_FIND_DATAA findData;
-    char* pFullFilePath;        /* Points to the end of the structure. */
-    size_t directoryPathLen;    /* The length of the directory section. */
+    fs_NtQueryDirectoryFile_proc pNtQueryDirectoryFile;
 } fs_iterator_win32;
+
+typedef struct
+{
+    fs_iterator_win32 base;
+    size_t offset;
+    size_t batchSize;
+    size_t nameCapacity;
+    LARGE_INTEGER buffer[FS_WIN32_DIRECTORY_QUERY_SIZE / sizeof(LARGE_INTEGER)];
+} fs_iterator_win32_nt;
 
 static void fs_free_iterator_win32(fs_iterator* pIterator);
 
@@ -7959,7 +7993,8 @@ static fs_iterator* fs_iterator_win32_resolve(fs_iterator_win32* pIteratorWin32,
     FS_ASSERT(pNewIteratorWin32 != NULL);
 
     pNewIteratorWin32->iterator.pFS = pFS;
-    pNewIteratorWin32->hFind        = hFind;
+    pNewIteratorWin32->hFind = hFind;
+    pNewIteratorWin32->pNtQueryDirectoryFile = NULL;
 
     /* Name. */
     pNewIteratorWin32->iterator.pName   = (char*)pNewIteratorWin32 + sizeof(fs_iterator_win32);
@@ -8020,11 +8055,148 @@ static HANDLE fs_find_first_file_win32(const fs_win32_char* pPath, WIN32_FIND_DA
     return FindFirstFile(pPath, pFD);
 }
 
-static fs_iterator* fs_first_win32(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
+static fs_iterator* fs_next_win32_nt(fs_iterator_win32_nt* pIterator)
+{
+    fs_FILE_FULL_DIR_INFORMATION* pEntry;
+    size_t nameCapacity;
+    int nameLen;
+    char* pName;
+
+    if (pIterator->offset == pIterator->batchSize) {
+        fs_IO_STATUS_BLOCK ioStatus;
+        LONG status;
+
+        status = pIterator->base.pNtQueryDirectoryFile(pIterator->base.hFind, NULL, NULL, NULL, &ioStatus, pIterator->buffer, sizeof(pIterator->buffer), FS_FileFullDirectoryInformation, FALSE, NULL, FALSE);
+        if (status != 0 || ioStatus.Information == 0) {
+            goto at_end;
+        }
+
+        pIterator->offset = 0;
+        pIterator->batchSize = ioStatus.Information;
+    }
+
+    pEntry = (fs_FILE_FULL_DIR_INFORMATION*)((char*)pIterator->buffer + pIterator->offset);
+
+    nameCapacity = (pEntry->FileNameLength / sizeof(WCHAR)) * 4 + 1;
+    if (nameCapacity > pIterator->nameCapacity) {
+        fs_iterator_win32_nt* pNewIterator;
+
+        pNewIterator = (fs_iterator_win32_nt*)fs_realloc(pIterator, sizeof(*pIterator) + nameCapacity, fs_get_allocation_callbacks(pIterator->base.iterator.pFS));
+        if (pNewIterator == NULL) {
+            goto at_end;
+        }
+
+        pIterator = pNewIterator;
+        pIterator->nameCapacity = nameCapacity;
+
+        pEntry = (fs_FILE_FULL_DIR_INFORMATION*)((char*)pIterator->buffer + pIterator->offset);
+    }
+
+    pName = (char*)(pIterator + 1); /* The name is placed at the end of the struct. */
+    nameLen = WideCharToMultiByte(CP_UTF8, 0, pEntry->FileName, (int)(pEntry->FileNameLength / sizeof(WCHAR)), pName, (int)pIterator->nameCapacity - 1, NULL, NULL);
+    if (nameLen == 0) {
+        goto at_end;
+    }
+
+    pName[nameLen] = '\0';
+
+    pIterator->base.iterator.pName   = pName;
+    pIterator->base.iterator.nameLen = (size_t)nameLen;
+    pIterator->base.iterator.info    = fs_file_info_win32_from_attributes(pEntry->EndOfFile.QuadPart, &pEntry->LastWriteTime, &pEntry->LastAccessTime, pEntry->FileAttributes, pEntry->EaSize);
+
+    if (pEntry->NextEntryOffset != 0) {
+        pIterator->offset += pEntry->NextEntryOffset;
+    } else {
+        pIterator->offset = pIterator->batchSize;
+    }
+
+    return &pIterator->base.iterator;
+
+at_end:
+    fs_free_iterator_win32(&pIterator->base.iterator);
+    return NULL;
+}
+
+static fs_iterator* fs_first_win32_nt(fs* pFS, const fs_win32_path* pPath)
+{
+    HMODULE hNTDLL;
+    fs_NtQueryDirectoryFile_proc pNtQueryDirectoryFile;
+    HANDLE hDirectory;
+    fs_iterator_win32_nt* pIterator;
+
+    if (pPath->len == 1 || pPath->path[pPath->len - 2] == ':' || pPath->path[pPath->len - 2] == '\\') {
+        return NULL;
+    }
+
+    if (pPath->path[pPath->len - 2] == '.') {
+        fs_win32_char root[4];
+
+        if (GetFullPathName(pPath->path, FS_COUNTOF(root), root, NULL) == 3 && root[1] == ':') {
+            return NULL;
+        }
+    }
+
+    hNTDLL = GetModuleHandleA("ntdll.dll");
+    if (hNTDLL == NULL) {
+        return NULL;
+    }
+
+    pNtQueryDirectoryFile = (fs_NtQueryDirectoryFile_proc)(fs_uintptr)GetProcAddress(hNTDLL, "NtQueryDirectoryFile");
+    if (pNtQueryDirectoryFile == NULL) {
+        return NULL;
+    }
+
+    hDirectory = CreateFile(pPath->path, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (hDirectory == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+
+    pIterator = (fs_iterator_win32_nt*)fs_malloc(sizeof(*pIterator) + FS_WIN32_MIN_ITERATOR_ALLOCATION_SIZE, fs_get_allocation_callbacks(pFS));
+    if (pIterator == NULL) {
+        CloseHandle(hDirectory);
+        return NULL;
+    }
+
+    pIterator->base.iterator.pFS = pFS;
+    pIterator->base.hFind = hDirectory;
+    pIterator->base.pNtQueryDirectoryFile = pNtQueryDirectoryFile;
+    pIterator->offset = 0;
+    pIterator->batchSize = 0;
+    pIterator->nameCapacity = FS_WIN32_MIN_ITERATOR_ALLOCATION_SIZE;
+
+    return fs_next_win32_nt(pIterator);
+}
+
+static fs_iterator* fs_first_win32_fff(fs* pFS, fs_win32_path* pPath)
 {
     fs_iterator* pIterator;
     HANDLE hFind;
     WIN32_FIND_DATA fd;
+    fs_result result;
+
+    /* The FindFirstFile() API uses a wildcard system. We need to append a "*" to our query. */
+    result = fs_win32_path_append(pPath, "*", fs_get_allocation_callbacks(pFS));
+    if (result != FS_SUCCESS) {
+        return NULL;
+    }
+
+    hFind = fs_find_first_file_win32(pPath->path, &fd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+
+    pIterator = fs_iterator_win32_resolve(NULL, pFS, hFind, &fd);
+    if (pIterator == NULL) {
+        FindClose(hFind);
+        return NULL;
+    }
+
+    return pIterator;
+}
+
+static fs_iterator* fs_first_win32(fs* pFS, const char* pDirectoryPath, size_t directoryPathLen, int mode)
+{
+    fs_iterator* pIterator;
     fs_result result;
     fs_win32_path query;
 
@@ -8041,33 +8213,21 @@ static fs_iterator* fs_first_win32(fs* pFS, const char* pDirectoryPath, size_t d
         return NULL;
     }
 
-    /*
-    At this point we have converted the first part of the query. Now we need to append "\*" to it. To do this
-    properly, we'll first need to remove any trailing slash, if any.
-    */
-    if (query.len > 0 && query.path[query.len - 1] == '\\') {
-        query.len -= 1;
-        query.path[query.len] = '\0';
+    if (query.len == 0 || query.path[query.len - 1] != '\\') {
+        result = fs_win32_path_append(&query, "\\", fs_get_allocation_callbacks(pFS));
+        if (result != FS_SUCCESS) {
+            fs_win32_path_uninit(&query, fs_get_allocation_callbacks(pFS));
+            return NULL;
+        }
     }
 
-    result = fs_win32_path_append(&query, "\\*", fs_get_allocation_callbacks(pFS));
-    if (result != FS_SUCCESS) {
-        fs_win32_path_uninit(&query, fs_get_allocation_callbacks(pFS));
-        return NULL;
-    }
-
-    hFind = fs_find_first_file_win32(query.path, &fd);
-    fs_win32_path_uninit(&query, fs_get_allocation_callbacks(pFS));
-
-    if (hFind == INVALID_HANDLE_VALUE) {
-        return NULL;
-    }
-
-    pIterator = fs_iterator_win32_resolve(NULL, pFS, hFind, &fd);
+    /* First try with NtQueryDirectoryFile(). If this fails we'll fall back to FindFirstFile(). */
+    pIterator = fs_first_win32_nt(pFS, &query);
     if (pIterator == NULL) {
-        FindClose(hFind);
-        return NULL;
+        pIterator = fs_first_win32_fff(pFS, &query);
     }
+
+    fs_win32_path_uninit(&query, fs_get_allocation_callbacks(pFS));
 
     return pIterator;
 }
@@ -8076,6 +8236,10 @@ static fs_iterator* fs_next_win32(fs_iterator* pIterator)
 {
     fs_iterator_win32* pIteratorWin32 = (fs_iterator_win32*)pIterator;
     WIN32_FIND_DATA fd;
+
+    if (pIteratorWin32->pNtQueryDirectoryFile != NULL) {
+        return fs_next_win32_nt((fs_iterator_win32_nt*)pIteratorWin32);
+    }
 
     if (!FindNextFile(pIteratorWin32->hFind, &fd)) {
         fs_free_iterator_win32(pIterator);
@@ -8093,7 +8257,12 @@ static void fs_free_iterator_win32(fs_iterator* pIterator)
         return;
     }
 
-    FindClose(pIteratorWin32->hFind);
+    if (pIteratorWin32->pNtQueryDirectoryFile != NULL) {
+        CloseHandle(pIteratorWin32->hFind);
+    } else {
+        FindClose(pIteratorWin32->hFind);
+    }
+
     fs_free(pIteratorWin32, fs_get_allocation_callbacks(pIterator->pFS));
 }
 
