@@ -1561,6 +1561,13 @@ int fs_test_system_duplicate(fs_test* pTest)
     }
 
     fs_file_close(pFile1);
+
+    if (fs_file_get_real_path(pFile2) == NULL || strcmp(fs_file_get_real_path(pFile2), pFilePath) != 0) {
+        printf("%s: Duplicated file lost its real path.\n", pTest->name);
+        fs_file_close(pFile2);
+        return FS_ERROR;
+    }
+
     fs_file_close(pFile2);
 
     return FS_SUCCESS;
@@ -2012,6 +2019,7 @@ int fs_test_mounts_read(fs_test* pTest)
     fs_test_state* pTestState = (fs_test_state*)pTest->pUserData;
     fs_result result;
     fs_file* pFile;
+    char pExpectedPath[256];
     char pData1[1] = {1};
     char pData2[2] = {2};
     char pData3[3] = {3};
@@ -2043,6 +2051,21 @@ int fs_test_mounts_read(fs_test* pTest)
     if (result != FS_SUCCESS) {
         return FS_ERROR;
     }
+
+    result = fs_file_open(pTestState->pFS, "/inner/b", FS_READ, &pFile);
+    if (result != FS_SUCCESS) {
+        printf("%s: Failed to open /inner/b.\n", pTest->name);
+        return FS_ERROR;
+    }
+
+    fs_path_append(pExpectedPath, sizeof(pExpectedPath), pTestState->pTempDir, FS_NULL_TERMINATED, "dir/dir2/b", FS_NULL_TERMINATED);
+    if (fs_file_get_real_path(pFile) == NULL || strcmp(fs_file_get_real_path(pFile), pExpectedPath) != 0) {
+        printf("%s: Incorrect real path for /inner/b.\n", pTest->name);
+        fs_file_close(pFile);
+        return FS_ERROR;
+    }
+
+    fs_file_close(pFile);
 
     /* The "c" file only exists in "dir3". */
     result = fs_test_mounts_read_file(pTest, "/inner/c", pData3, sizeof(pData3));
@@ -2690,6 +2713,12 @@ int fs_test_archives_mount(fs_test* pTest)
     result = fs_file_open(pTestState->pFS, "archive/b", FS_READ, &pFile);
     if (result != FS_SUCCESS) {
         printf("%s: Failed to open file inside mounted archive.\n", pTest->name);
+        return FS_ERROR;
+    }
+
+    if (fs_file_get_fs(pFile) == pTestState->pFS || fs_file_get_real_path(pFile) == NULL || strcmp(fs_file_get_real_path(pFile), "b") != 0) {
+        printf("%s: Incorrect file system or real path for archive/b.\n", pTest->name);
+        fs_file_close(pFile);
         return FS_ERROR;
     }
 

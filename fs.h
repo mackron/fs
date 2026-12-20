@@ -2747,6 +2747,27 @@ fs_file_get_stream()
 */
 FS_API fs* fs_file_get_fs(fs_file* pFile);
 
+/*
+Retrieves the real path of a file.
+
+
+Parameters
+----------
+pFile : (in)
+    A pointer to the file whose real path is being retrieved. Must not be NULL.
+
+
+Return Value
+------------
+Returns the real path of the file, or NULL if `pFile` is NULL.
+
+
+See Also
+--------
+fs_file_get_fs()
+*/
+FS_API const char* fs_file_get_real_path(fs_file* pFile);
+
 
 /*
 The same as `fs_first()`, but with the length of the directory path specified explicitly.

@@ -1899,6 +1899,7 @@ struct fs_file
     fs* pFS;
     fs_stream* pStreamForBackend;   /* The stream for use by the backend. Different to `stream`. This is a duplicate of the stream used by `pFS` so the backend can do reading. */
     size_t backendDataSize;
+    size_t realPathSize;
 };
 
 typedef enum fs_mount_priority
@@ -3219,17 +3220,17 @@ FS_API fs_bool32 fs_path_looks_like_archive(fs* pFS, const char* pPath, size_t p
 }
 
 
-static size_t fs_file_duplicate_alloc_size(fs* pFS)
-{
-    return sizeof(fs_file) + fs_backend_file_alloc_size(fs_get_backend_or_default(pFS), pFS);
-}
-
-static void fs_file_preinit_no_stream(fs_file* pFile, fs* pFS, size_t backendDataSize)
+static void fs_file_preinit_no_stream(fs_file* pFile, fs* pFS, size_t backendDataSize, const char* pRealPath, size_t realPathSize)
 {
     FS_ASSERT(pFile != NULL);
 
     pFile->pFS = pFS;
     pFile->backendDataSize = backendDataSize;
+    pFile->realPathSize = realPathSize;
+
+    if (realPathSize > 0) {
+        FS_COPY_MEMORY(FS_OFFSET_PTR(pFile, sizeof(fs_file) + backendDataSize), pRealPath, realPathSize);
+    }
 }
 
 static void fs_file_uninit(fs_file* pFile);
@@ -3257,7 +3258,9 @@ static fs_result fs_file_stream_tell(fs_stream* pStream, fs_int64* pCursor)
 
 static size_t fs_file_stream_alloc_size(fs_stream* pStream)
 {
-    return fs_file_duplicate_alloc_size(fs_file_get_fs((fs_file*)pStream));
+    fs_file* pFile = (fs_file*)pStream;
+
+    return sizeof(fs_file) + pFile->backendDataSize + pFile->realPathSize;
 }
 
 static fs_result fs_file_stream_duplicate(fs_stream* pStream, fs_stream* pDuplicatedStream)
@@ -3270,7 +3273,7 @@ static fs_result fs_file_stream_duplicate(fs_stream* pStream, fs_stream* pDuplic
     FS_ASSERT(pDuplicatedStreamFile != NULL);
 
     /* The stream will already have been initialized at a higher level in fs_stream_duplicate(). */
-    fs_file_preinit_no_stream(pDuplicatedStreamFile, fs_file_get_fs(pStreamFile), pStreamFile->backendDataSize);
+    fs_file_preinit_no_stream(pDuplicatedStreamFile, fs_file_get_fs(pStreamFile), pStreamFile->backendDataSize, fs_file_get_real_path(pStreamFile), pStreamFile->realPathSize);
 
     result = fs_backend_file_duplicate(fs_get_backend_or_default(pStreamFile->pFS), pStreamFile, pDuplicatedStreamFile);
     if (result != FS_SUCCESS) {
@@ -3518,7 +3521,7 @@ static void fs_file_free(fs_file** ppFile)
     *ppFile = NULL;
 }
 
-static fs_result fs_file_alloc(fs* pFS, fs_file** ppFile)
+static fs_result fs_file_alloc(fs* pFS, const char* pRealPath, size_t realPathSize, fs_file** ppFile)
 {
     fs_file* pFile;
     fs_result result;
@@ -3533,7 +3536,7 @@ static fs_result fs_file_alloc(fs* pFS, fs_file** ppFile)
 
     backendDataSizeInBytes = fs_backend_file_alloc_size(pBackend, pFS);
 
-    pFile = (fs_file*)fs_calloc(sizeof(fs_file) + backendDataSizeInBytes, fs_get_allocation_callbacks(pFS));
+    pFile = (fs_file*)fs_calloc(sizeof(fs_file) + backendDataSizeInBytes + realPathSize, fs_get_allocation_callbacks(pFS));
     if (pFile == NULL) {
         return FS_OUT_OF_MEMORY;
     }
@@ -3545,8 +3548,7 @@ static fs_result fs_file_alloc(fs* pFS, fs_file** ppFile)
         return result;
     }
 
-    pFile->pFS = pFS;
-    pFile->backendDataSize = backendDataSizeInBytes;
+    fs_file_preinit_no_stream(pFile, pFS, backendDataSizeInBytes, pRealPath, realPathSize);
 
     /* The reference count of the fs object needs to be incremented. It'll be decremented in fs_file_free(). */
     fs_ref(pFS);
@@ -3566,10 +3568,18 @@ static fs_result fs_file_alloc_and_open_or_info(fs* pFS, const char* pFilePath, 
         return FS_INVALID_ARGS;
     }
 
+    isStandardIOFile = (pFilePath == FS_STDIN || pFilePath == FS_STDOUT || pFilePath == FS_STDERR);
+
     if (ppFile != NULL) {
+        size_t realPathSize = 0;
+
         FS_ASSERT(*ppFile == NULL);
 
-        result = fs_file_alloc(pFS, ppFile);
+        if (!isStandardIOFile) {
+            realPathSize = strlen(pFilePath) + 1;
+        }
+
+        result = fs_file_alloc(pFS, pFilePath, realPathSize, ppFile);
         if (result != FS_SUCCESS) {
             return result;
         }
@@ -3586,8 +3596,6 @@ static fs_result fs_file_alloc_and_open_or_info(fs* pFS, const char* pFilePath, 
             return result;
         }
     }
-
-    isStandardIOFile = (pFilePath == FS_STDIN || pFilePath == FS_STDOUT || pFilePath == FS_STDERR);
 
     /*
     This is the lowest level opening function. We never want to look at mounts when opening from here. The input
@@ -4065,7 +4073,7 @@ FS_API fs_result fs_file_duplicate(fs_file* pFile, fs_file** ppDuplicate)
         return FS_INVALID_ARGS;
     }
 
-    result = fs_file_alloc(pFile->pFS, ppDuplicate);
+    result = fs_file_alloc(pFile->pFS, fs_file_get_real_path(pFile), pFile->realPathSize, ppDuplicate);
     if (result != FS_SUCCESS) {
         return result;
     }
@@ -4109,6 +4117,15 @@ FS_API fs* fs_file_get_fs(fs_file* pFile)
     }
 
     return pFile->pFS;
+}
+
+FS_API const char* fs_file_get_real_path(fs_file* pFile)
+{
+    if (pFile == NULL || pFile->realPathSize == 0) {
+        return NULL;
+    }
+
+    return (const char*)FS_OFFSET_PTR(pFile, sizeof(fs_file) + pFile->backendDataSize);
 }
 
 
@@ -6486,9 +6503,6 @@ typedef struct fs_file_posix
     int fd;
     fs_bool32 isStandardHandle; /* Whether or not the file handle is to stdout, stderr or stdin. */
     int openMode;               /* The original open mode for duplication purposes. */
-    char* pFilePath;            /* A copy of the original file path for duplication purposes. */
-    char  pFilePathStack[128];
-    char* pFilePathHeap;
 } fs_file_posix;
 
 static size_t fs_file_alloc_size_posix(fs* pFS)
@@ -6502,7 +6516,6 @@ static fs_result fs_file_open_posix(fs* pFS, fs_stream* pStream, const char* pFi
     fs_file_posix* pFilePosix = (fs_file_posix*)fs_file_get_backend_data(pFile);
     int fd;
     int flags = 0;
-    size_t filePathLen;
 
     if ((openMode & FS_READ) != 0) {
         if ((openMode & FS_WRITE) != 0) {
@@ -6548,32 +6561,7 @@ static fs_result fs_file_open_posix(fs* pFS, fs_stream* pStream, const char* pFi
     }
 
     pFilePosix->fd = fd;
-
-    /*
-    In order to support duplication we need to keep track of the original file path and open modes. Using dup() is
-    not an option because that results in a shared read/write pointer, whereas we need them to be separate. We need
-    not do this for standard handles.
-    */
-    if (!pFilePosix->isStandardHandle) {  
-        pFilePosix->openMode = openMode;
-
-        filePathLen = strlen(pFilePath);
-
-        if (filePathLen < FS_COUNTOF(pFilePosix->pFilePathStack)) {
-            pFilePosix->pFilePath = pFilePosix->pFilePathStack;
-        } else {
-            pFilePosix->pFilePathHeap = (char*)fs_malloc(filePathLen + 1, fs_get_allocation_callbacks(pFS));
-            if (pFilePosix->pFilePathHeap == NULL) {
-                close(fd);
-                return FS_OUT_OF_MEMORY;
-            }
-
-            pFilePosix->pFilePath = pFilePosix->pFilePathHeap;
-        }
-
-        fs_strcpy(pFilePosix->pFilePath, pFilePath);
-    }
-
+    pFilePosix->openMode = openMode;
 
     (void)pFS;
     (void)pStream;
@@ -6590,7 +6578,6 @@ static void fs_file_close_posix(fs_file* pFile)
     }
 
     close(pFilePosix->fd);
-    fs_free(pFilePosix->pFilePathHeap, fs_get_allocation_callbacks(fs_file_get_fs(pFile)));
 }
 
 static fs_result fs_file_read_posix(fs_file* pFile, void* pDst, size_t bytesToRead, size_t* pBytesRead)
@@ -6768,7 +6755,7 @@ static fs_result fs_file_duplicate_posix(fs_file* pFile, fs_file* pDuplicate)
         return FS_INVALID_OPERATION;
     }
 
-    result = fs_file_open_posix(fs_file_get_fs(pFile), NULL, pFilePosix->pFilePath, pFilePosix->openMode, pDuplicate);
+    result = fs_file_open_posix(fs_file_get_fs(pFile), NULL, fs_file_get_real_path(pFile), pFilePosix->openMode, pDuplicate);
     if (result != FS_SUCCESS) {
         return result;
     }
@@ -7544,9 +7531,6 @@ typedef struct fs_file_win32
     fs_bool32 isStandardHandle; /* Whether or not the file handle is to stdout, stderr or stdin. */
     fs_bool32 seekToEndOnWrite;
     int openMode;               /* The original open mode for duplication purposes. */
-    char* pFilePath;
-    char  pFilePathStack[256];
-    char* pFilePathHeap;
 } fs_file_win32;
 
 static size_t fs_file_alloc_size_win32(fs* pFS)
@@ -7564,7 +7548,6 @@ static fs_result fs_file_open_win32(fs* pFS, fs_stream* pStream, const char* pFi
     DWORD dwDesiredAccess = 0;
     DWORD dwShareMode = 0;
     DWORD dwCreationDisposition = OPEN_EXISTING;
-    size_t filePathLen;
 
     /*  */ if (pFilePath == FS_STDIN ) {
         hFile = GetStdHandle(STD_INPUT_HANDLE);
@@ -7640,30 +7623,6 @@ static fs_result fs_file_open_win32(fs* pFS, fs_stream* pStream, const char* pFi
     /* We need to keep track of the open mode for duplication purposes. */
     pFileWin32->openMode = openMode;
 
-    /* We need to make a copy of the path for duplication purposes. */
-    filePathLen = strlen(pFilePath);
-
-    if (filePathLen < FS_COUNTOF(pFileWin32->pFilePathStack)) {
-        pFileWin32->pFilePath = pFileWin32->pFilePathStack;
-    } else {
-        pFileWin32->pFilePathHeap = (char*)fs_malloc(filePathLen + 1, fs_get_allocation_callbacks(pFS));
-        if (pFileWin32->pFilePathHeap == NULL) {
-            result = FS_OUT_OF_MEMORY;
-            if (pFileWin32->isStandardHandle == FS_FALSE) {
-                CloseHandle(pFileWin32->hFile);
-            }
-
-            fs_win32_path_uninit(&path, fs_get_allocation_callbacks(pFS));
-            return result;
-        }
-
-        pFileWin32->pFilePath = pFileWin32->pFilePathHeap;
-    }
-
-    fs_strcpy(pFileWin32->pFilePath, pFilePath);
-
-
-    /* All done. */
     fs_win32_path_uninit(&path, fs_get_allocation_callbacks(pFS));
 
     (void)pStream;
@@ -7676,7 +7635,6 @@ static void fs_file_close_win32(fs_file* pFile)
 
     if (pFileWin32->isStandardHandle == FS_FALSE) {
         CloseHandle(pFileWin32->hFile);
-        fs_free(pFileWin32->pFilePathHeap, fs_get_allocation_callbacks(fs_file_get_fs(pFile)));
     }
 }
 
@@ -7879,7 +7837,7 @@ static fs_result fs_file_duplicate_win32(fs_file* pFile, fs_file* pDuplicate)
         return FS_INVALID_OPERATION;
     }
 
-    result = fs_file_open_win32(fs_file_get_fs(pFile), NULL, pFileWin32->pFilePath, pFileWin32->openMode, pDuplicate);
+    result = fs_file_open_win32(fs_file_get_fs(pFile), NULL, fs_file_get_real_path(pFile), pFileWin32->openMode, pDuplicate);
     if (result != FS_SUCCESS) {
         return result;
     }
